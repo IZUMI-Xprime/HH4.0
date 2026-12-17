@@ -133,8 +133,8 @@ OpResult HandController::setMode(OperatingMode mode, CommandSource source, uint3
 
     stopAllInternal();
     arbiter_.setModeRaw(mode);
+    camera_link_lost_ = false;
     if (mode == OperatingMode::CAMERA) {
-        camera_link_lost_ = false;
         safety_.resetCameraWatchdog(now_ms);
     }
     char msg[64];

@@ -13,6 +13,7 @@ available through thread-safe getters.
 
 from __future__ import annotations
 
+import base64
 import json
 import queue
 import socket
@@ -32,6 +33,8 @@ class VisionLink:
         self._connected = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
+        self._pending_preview: Optional[Dict[str, Any]] = None
         self._telemetry: Dict[str, Any] = {}
         self._last_error: Optional[Dict[str, Any]] = None
         self._last_error_logged = ""
@@ -95,6 +98,19 @@ class VisionLink:
     def send_heartbeat(self) -> None:
         self._enqueue({"command": "PING"})
 
+    def send_preview_frame(self, jpeg_bytes: bytes, meta: Optional[Dict[str, Any]] = None) -> None:
+        """Stage latest annotated CV frame for WebSocket relay without blocking commands."""
+        if not isinstance(self, BackendLink) or not jpeg_bytes:
+            return
+        payload: Dict[str, Any] = {
+            "type": "vision_frame",
+            "jpeg": base64.b64encode(jpeg_bytes).decode("ascii"),
+        }
+        if meta:
+            payload.update(meta)
+        with self._preview_lock:
+            self._pending_preview = payload
+
     # -- worker -------------------------------------------------------------
     def _enqueue(self, message: Dict[str, Any]) -> None:
         message = dict(message)
@@ -121,13 +137,19 @@ class VisionLink:
                 self._connected.set()
                 self._on_connected(conn)
                 while not self._stop.is_set():
-                    # Drain queued outgoing messages first.
+                    # Drain queued outgoing commands first.
                     while True:
                         try:
                             message = self._tx.get_nowait()
                         except queue.Empty:
                             break
                         self._write(conn, json.dumps(message, separators=(",", ":")) + "\n")
+                    preview = None
+                    with self._preview_lock:
+                        preview = self._pending_preview
+                        self._pending_preview = None
+                    if preview is not None:
+                        self._write(conn, json.dumps(preview, separators=(",", ":")) + "\n")
                     line = self._readline(conn, timeout=0.02)
                     if line:
                         self._handle_line(line)
@@ -141,6 +163,10 @@ class VisionLink:
                         }
             finally:
                 self._connected.clear()
+                with self._lock:
+                    self._telemetry = {}
+                with self._preview_lock:
+                    self._pending_preview = None
                 if conn is not None:
                     try:
                         self._close(conn)
@@ -176,6 +202,8 @@ class VisionLink:
         with self._lock:
             if kind == "telemetry":
                 self._telemetry = msg
+            elif kind == "pong" and "mode" in msg:
+                self._telemetry = {**self._telemetry, "mode": msg["mode"]}
             elif kind == "error":
                 self._last_error = msg
 

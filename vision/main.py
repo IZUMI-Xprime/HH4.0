@@ -46,6 +46,7 @@ from hand_tracker import (  # noqa: E402
     HandTracker,
     MediaPipeHandDetector,
     OpenCVFrameSource,
+    OpenCVHandDetector,
     SyntheticHandDetector,
     ensure_model,
 )
@@ -173,7 +174,15 @@ class VisionApp:
         self.min_palm_facing = float(tracking_cfg.get("min_palm_facing", 0.35))
         self.min_palm_scale = float(tracking_cfg.get("min_palm_scale", 0.025))
         self.min_landmark_visibility = float(tracking_cfg.get("min_landmark_visibility", 0.40))
+        self.opencv_fallback = bool(tracking_cfg.get("opencv_fallback", True))
+        self.opencv_use_roi = bool(tracking_cfg.get("opencv_use_roi", True))
+        self.opencv_min_area = int(tracking_cfg.get("opencv_min_area", 2200))
+        self.detector_kind = "synthetic"
 
+        self.only_in_camera_mode = (
+            bool(camera_cfg.get("only_in_camera_mode", tracking_cfg.get("only_in_camera_mode", True)))
+            and not bool(getattr(args, "always_on", False))
+        )
         self.show_preview = bool(tracking_cfg.get("show_preview", True)) and not args.no_display
         self.mirror_preview = bool(camera_cfg.get("mirror_preview", False))
         self.window_name = str(tracking_cfg.get("window_name", "Robotic Hand - Vision Control"))
@@ -247,11 +256,17 @@ class VisionApp:
 
         self.tracking_enabled = bool(args.start_tracking)
         self.running = True
+        self._source_open = False
+        self._preview_open = False
+        self._last_standby_reason = ""
+        self._last_standby_log = 0.0
+        self._last_open_fail_log = 0.0
         self.status_message = "Press SPACE to start tracking, C to calibrate, E for emergency stop"
         self.status_until = time.monotonic() + 5.0
         self.last_frame_time = time.monotonic()
         self.last_command_time = 0.0
         self.last_heartbeat_time = 0.0
+        self.last_preview_time = 0.0
         self.last_stdout_time = 0.0
         self.last_result = None
         self.calibration_banner = ""
@@ -261,8 +276,9 @@ class VisionApp:
         self.status_until = time.monotonic() + seconds
 
     def setup(self) -> bool:
+        tracking_cfg = self.config.get("tracking", {})
+        calibration_cfg = self.config.get("calibration", {})
         if not self.synthetic:
-            tracking_cfg = self.config.get("tracking", {})
             model_path = (self.base_dir / str(tracking_cfg.get("model_path", "models/hand_landmarker.task"))).resolve()
             model_url = str(tracking_cfg.get("model_url", ""))
             try:
@@ -274,22 +290,41 @@ class VisionApp:
                     min_presence_confidence=float(tracking_cfg.get("min_hand_presence_confidence", 0.55)),
                     min_tracking_confidence=float(tracking_cfg.get("min_tracking_confidence", 0.50)),
                 )
+                self.detector_kind = "mediapipe"
             except Exception as exc:
-                print(f"[vision] detector error: {exc}")
-                return False
+                if not self.opencv_fallback:
+                    print(f"[vision] detector error: {exc}")
+                    return False
+                print(f"[vision] MediaPipe unavailable ({exc}); using pure-OpenCV contour fallback detector")
+                handed = str(tracking_cfg.get("handedness", "Right"))
+                self.detector = OpenCVHandDetector(
+                    handedness=handed if handed in ("Left", "Right") else "Right",
+                    min_area=self.opencv_min_area,
+                    use_roi=self.opencv_use_roi,
+                )
+                self.detector_kind = "opencv-fallback"
+                if self.calibration_source == "default":
+                    _, world_open = synthetic_hand_3d(0.0)
+                    _, world_closed = synthetic_hand_3d(1.0)
+                    self.calibration = CalibrationParams(
+                        open_raw=finger_flexions(
+                            world_open,
+                            thumb_opposition_weight=self.thumb_opposition_weight,
+                        ),
+                        closed_raw=finger_flexions(
+                            world_closed,
+                            thumb_opposition_weight=self.thumb_opposition_weight,
+                        ),
+                        min_span=float(calibration_cfg.get("min_span", 0.15)),
+                    )
+                    self.calibration_source = "opencv-default"
+                    self.mapper.calibration = self.calibration
 
         self.tracker = HandTracker(
             detector=self.detector,
-            handedness=str(self.config.get("tracking", {}).get("handedness", "any")),
+            handedness=str(tracking_cfg.get("handedness", "any")),
             min_confidence=self.min_confidence,
         )
-
-        if not self.source.open():
-            print(f"[vision] could not open frame source: {self.source.describe()}")
-            return False
-        self.source_label = self.source.describe()
-        print(f"[vision] source={self.source_label} calibration={self.calibration_source} mapping="
-              f"{self.robot_fingers[0].name}..{self.robot_fingers[-1].name} simulated={self.synthetic}")
 
         transport_cfg = dict(self.config.get("transport", {}))
         transport_cfg["mode"] = self.link_mode
@@ -300,10 +335,94 @@ class VisionApp:
             print(f"[vision] could not start link: {exc}")
             return False
 
-        self.last_heartbeat_time = time.monotonic()
+        self.last_heartbeat_time = 0.0
+        if not self.only_in_camera_mode:
+            if not self._open_camera():
+                print(f"[vision] could not open frame source: {self.source.describe()}")
+                return False
+            print(f"[vision] source={self.source_label} detector={self.detector_kind} calibration={self.calibration_source} mapping="
+                  f"{self.robot_fingers[0].name}..{self.robot_fingers[-1].name} simulated={self.synthetic} (always-on)")
+        else:
+            print(f"[vision] standby detector={self.detector_kind} calibration={self.calibration_source} "
+                  f"simulated={self.synthetic} (camera will open only in CAMERA mode)")
+
         if self.tracking_enabled:
             self.mapper.reset()
         return True
+
+    def _camera_allowed(self) -> tuple[bool, str]:
+        fw_connected = bool(self.link is not None and self.link.connected)
+        fw_mode = self.link.telemetry().get("mode") if self.link is not None else None
+        if not self.only_in_camera_mode:
+            return True, "always-on"
+        if self.synthetic and not fw_connected:
+            return True, "synthetic standalone"
+        if not fw_connected:
+            return False, "waiting for controller link"
+        if fw_mode != "CAMERA":
+            return False, f"mode={fw_mode or '--'}"
+        return True, "CAMERA"
+
+    def _open_camera(self) -> bool:
+        if self._source_open:
+            return True
+        if not self.source.open():
+            now = time.monotonic()
+            if now - self._last_open_fail_log >= 3.0:
+                self._last_open_fail_log = now
+                print(f"[vision] could not open frame source: {self.source.describe()}")
+            return False
+        self._source_open = True
+        self.source_label = self.source.describe()
+        self.mapper.reset()
+        self.last_frame_time = time.monotonic()
+        self.last_command_time = 0.0
+        self.last_preview_time = 0.0
+        self.last_result = None
+        print(f"[vision] camera ON ({self.source_label}, detector={self.detector_kind})")
+        return True
+
+    def _close_camera(self, reason: str) -> None:
+        was_open = self._source_open
+        if self._source_open:
+            self.mapper.reset()
+            if self.session.stage in ("open", "closed"):
+                self.session.stage = "idle"
+            self.last_result = None
+            try:
+                self.source.close()
+            except Exception:
+                pass
+            self._source_open = False
+        if self._preview_open:
+            try:
+                cv2.destroyWindow(self.window_name)
+            except Exception:
+                try:
+                    cv2.destroyAllWindows()
+                except Exception:
+                    pass
+            self._preview_open = False
+        if was_open:
+            print(f"[vision] camera OFF ({reason})")
+
+    def _pump_heartbeat(self, now_mono: float) -> Optional[Dict[str, Any]]:
+        assert self.link is not None
+        if not self.link.connected:
+            self.last_heartbeat_time = 0.0
+        elif self.last_heartbeat_time == 0.0 or now_mono - self.last_heartbeat_time >= self.link.heartbeat_s:
+            self.link.send_heartbeat()
+            self.last_heartbeat_time = now_mono
+
+        err = self.link.pop_new_error()
+        if err is not None:
+            if err.get("code") == "WRONG_MODE":
+                # Mode likely changed away from CAMERA; refresh mode immediately.
+                self.last_heartbeat_time = 0.0
+            else:
+                self.set_status(f"Link error: {err.get('code')} {err.get('message')}", 3.0)
+                print(f"[vision] link error: {err.get('code')}: {err.get('message')}")
+        return err
 
     def toggle_tracking(self) -> None:
         self.tracking_enabled = not self.tracking_enabled
@@ -369,6 +488,24 @@ class VisionApp:
     def step(self) -> bool:
         """Process one frame. Returns False when the loop should exit."""
         assert self.tracker is not None and self.link is not None and self.detector is not None
+        now_mono = time.monotonic()
+        self._pump_heartbeat(now_mono)
+
+        allowed, reason = self._camera_allowed()
+        if not allowed:
+            self._close_camera(reason)
+            if reason != self._last_standby_reason or now_mono - self._last_standby_log >= 5.0:
+                self._last_standby_reason = reason
+                self._last_standby_log = now_mono
+                print(f"[vision] standby ({reason}, camera=OFF)")
+            time.sleep(0.05)
+            return True
+
+        self._last_standby_reason = ""
+        if not self._open_camera():
+            time.sleep(0.25)
+            return True
+
         frame = self.source.read()
         if frame is None:
             self.set_status("Camera frame read failed")
@@ -435,23 +572,15 @@ class VisionApp:
                 self.set_status("Hand tracking recovered")
                 print("[vision] hand tracking recovered")
 
-        if now_mono - self.last_heartbeat_time >= self.link.heartbeat_s:
-            self.link.send_heartbeat()
-            self.last_heartbeat_time = now_mono
-
         # ----- overlay -----------------------------------------------------
         now_for_status = time.monotonic()
         telemetry = self.link.telemetry()
         fw_mode = telemetry.get("mode", "--")
         fw_connected = self.link.connected
-        err = self.link.pop_new_error()
-        if err is not None:
-            self.set_status(f"Link error: {err.get('code')} {err.get('message')}", 3.0)
-            print(f"[vision] link error: {err.get('code')}: {err.get('message')}")
 
         status_lines: List[str] = []
         if not self.synthetic:
-            status_lines.append(f"Source: {self.source_label}")
+            status_lines.append(f"Source: {self.source_label} [{self.detector_kind}]")
         status_lines.append(
             f"Link[{self.link_mode}]: {'CONNECTED' if fw_connected else 'reconnecting'}  FW mode: {fw_mode}"
         )
@@ -506,7 +635,10 @@ class VisionApp:
                             (235, 235, 235), 1, cv2.LINE_AA)
 
         # Bottom guidance line.
-        guide = "SPACE start/stop | C calibrate | E e-stop | Q quit"
+        if isinstance(self.detector, OpenCVHandDetector):
+            guide = "SPACE track | C calib | R ROI | B bg | E e-stop | Q quit"
+        else:
+            guide = "SPACE start/stop | C calibrate | E e-stop | Q quit"
         cv2.putText(annotated, guide, (10, annotated.shape[0] - 38), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
                     (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(annotated, guide, (10, annotated.shape[0] - 38), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
@@ -526,13 +658,61 @@ class VisionApp:
             top_offset=20 if self.synthetic else 0,
         )
 
+        # Stream annotated CV frame + fingertip/pointing metadata to backend GUI at ~15 Hz.
+        if self.link.connected and now_mono - self.last_preview_time >= (1.0 / 15.0):
+            self.last_preview_time = now_mono
+            h_ann, w_ann = annotated.shape[:2]
+            if w_ann > 640:
+                stream_img = cv2.resize(annotated, (640, int(round(h_ann * (640.0 / w_ann)))), interpolation=cv2.INTER_AREA)
+            else:
+                stream_img = annotated
+            ok_jpg, enc = cv2.imencode(".jpg", stream_img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+            if ok_jpg:
+                pose = "NO_HAND"
+                tips = []
+                if observation is not None and raw is not None:
+                    idx_open = float(raw[1]) < 0.35
+                    others_closed = float(raw[2]) > 0.45 and float(raw[3]) > 0.45 and float(raw[4]) > 0.45
+                    if idx_open and others_closed:
+                        pose = "POINTING"
+                    elif all(float(v) < 0.28 for v in raw):
+                        pose = "OPEN"
+                    elif all(float(v) > 0.55 for v in raw):
+                        pose = "FIST"
+                    else:
+                        pose = "ACTIVE"
+                    for tidx in (4, 8, 12, 16, 20):
+                        if tidx < len(observation.landmarks):
+                            lm = observation.landmarks[tidx]
+                            tips.append([round(1.0 - lm.x if mirror else lm.x, 3), round(lm.y, 3)])
+                meta = {
+                    "detector": self.detector_kind,
+                    "hand": observation is not None,
+                    "handedness": observation.handedness if observation is not None else "--",
+                    "confidence": round(float(observation.confidence), 2) if observation is not None else 0.0,
+                    "tracking": self.tracking_enabled,
+                    "pose": pose,
+                    "occluded": bool(wrist_frame is not None and wrist_frame.occluded),
+                    "wrist": {
+                        "pitch": round(wrist_frame.pitch_deg, 1),
+                        "roll": round(wrist_frame.roll_deg, 1),
+                        "yaw": round(wrist_frame.yaw_deg, 1),
+                    } if wrist_frame is not None and wrist_frame.valid else None,
+                    "flexions": [round(float(v), 3) for v in raw] if raw is not None else None,
+                    "tips": tips,
+                    "simulated": self.synthetic,
+                }
+                self.link.send_preview_frame(enc.tobytes(), meta)
+
         if self.show_preview:
             try:
                 cv2.imshow(self.window_name, annotated)
+                self._preview_open = True
                 key = cv2.waitKey(1) & 0xFF
             except cv2.error as exc:
                 print(f"[vision] preview disabled (OpenCV GUI error: {exc})")
                 self.show_preview = False
+                self._preview_open = False
                 key = 255
         else:
             key = 255
@@ -545,6 +725,16 @@ class VisionApp:
             self.start_calibration()
         elif key in (ord("e"), ord("E")):
             self.emergency_stop()
+        elif key in (ord("r"), ord("R")) and isinstance(self.detector, OpenCVHandDetector):
+            use_roi = self.detector.toggle_roi()
+            self.set_status(f"Hand zone ROI: {'ON' if use_roi else 'FULL FRAME'}")
+        elif key in (ord("b"), ord("B")) and isinstance(self.detector, OpenCVHandDetector):
+            if self.detector.has_background:
+                self.detector.clear_background()
+                self.set_status("Background mask cleared")
+            else:
+                self.detector.capture_background(frame)
+                self.set_status("Background captured (hold hand inside zone)")
 
         # One-line stdout status at 2 Hz for headless use and logs.
         if now_mono - self.last_stdout_time >= 0.5:
@@ -600,7 +790,7 @@ class VisionApp:
     def shutdown(self) -> None:
         if self.link is not None:
             try:
-                if self.tracking_enabled:
+                if self.tracking_enabled and self._source_open:
                     self.link.send_stop("vision application closing")
             except Exception:
                 pass
@@ -610,16 +800,18 @@ class VisionApp:
                 self.source.close()
             except Exception:
                 pass
+            self._source_open = False
         if self.detector is not None:
             try:
                 self.detector.close()
             except Exception:
                 pass
-        if self.show_preview:
+        if self.show_preview or self._preview_open:
             try:
                 cv2.destroyAllWindows()
             except Exception:
                 pass
+            self._preview_open = False
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -632,6 +824,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="override transport.mode")
     parser.add_argument("--start-tracking", action="store_true", help="begin with camera control enabled")
     parser.add_argument("--no-display", action="store_true", help="run without an OpenCV preview window")
+    parser.add_argument("--always-on", action="store_true", help="keep camera active even when controller is not in CAMERA mode")
     parser.add_argument("--max-frames", type=int, default=0, help="stop after N frames (0 = unlimited)")
     parser.add_argument("--max-seconds", type=float, default=0.0, help="stop after N seconds (0 = unlimited)")
     return parser.parse_args(argv)

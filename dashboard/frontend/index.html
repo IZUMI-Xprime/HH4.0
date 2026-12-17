@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Robotic Hand Workbench</title>
-  <link rel="stylesheet" href="styles.css?v=10">
+  <link rel="stylesheet" href="styles.css?v=13">
 </head>
 <body>
   <header class="topbar">
@@ -29,6 +29,7 @@
         <div class="summary-item"><span class="summary-label">Faults</span><span id="summary-faults" class="summary-value">0</span></div>
         <div class="summary-item summary-log-item"><span class="summary-label">Log</span><span id="summary-log" class="summary-value summary-path">—</span></div>
       </div>
+      <button id="btn-camera-view" class="btn btn-ghost hidden" type="button">Camera View</button>
       <button id="btn-calibration" class="btn btn-ghost" type="button">Calibration</button>
       <button id="btn-clear-estop" class="btn btn-amber" type="button" disabled>Clear E-Stop</button>
       <button id="btn-estop" class="btn btn-estop" type="button" title="Stops all motion and puts the controller in SAFE mode">
@@ -98,6 +99,7 @@
       <div class="drawer-bar">
         <div class="drawer-tabs" role="tablist" aria-label="Drawer sections">
           <button id="tab-btn-gestures" class="drawer-tab active" type="button" role="tab" aria-selected="true" data-drawer-tab="gestures">Gestures &amp; Poses</button>
+          <button id="tab-btn-camera" class="drawer-tab hidden" type="button" role="tab" aria-selected="false" data-drawer-tab="camera">Camera View</button>
           <button id="tab-btn-calibration" class="drawer-tab" type="button" role="tab" aria-selected="false" data-drawer-tab="calibration">Calibration</button>
           <button id="tab-btn-events" class="drawer-tab" type="button" role="tab" aria-selected="false" data-drawer-tab="events">Event Feed</button>
         </div>
@@ -134,6 +136,35 @@
           </div>
         </div>
 
+        <div id="drawer-panel-camera" class="drawer-pane hidden" role="tabpanel" data-drawer-panel="camera">
+          <div class="camera-split">
+            <div class="camera-stage">
+              <img id="camera-stream" class="camera-stream hidden" alt="Live CV camera feed with fingertip tracking">
+              <div id="camera-offline" class="camera-offline">
+                <strong>Camera Off</strong>
+                <span>Webcam and CV tracking only run in Camera mode. Select Camera mode above to activate.</span>
+              </div>
+            </div>
+            <div class="camera-telemetry">
+              <div class="drawer-subhead">
+                <span class="section-title">CV Hand &amp; Fingertip Telemetry</span>
+                <div class="cam-badges">
+                  <span id="cam-status-badge" class="badge">OFFLINE</span>
+                  <span id="cam-pose-badge" class="badge info">NO_HAND</span>
+                  <span id="cam-detector-badge" class="badge">—</span>
+                  <span id="cam-hand-badge" class="badge">—</span>
+                </div>
+              </div>
+              <div class="cam-wrist-row">
+                <span class="cam-meta-label">WRIST 3D</span>
+                <span id="cam-wrist-val" class="tabular">P — · R — · Y —</span>
+                <span id="cam-occ-badge" class="badge hidden">HOLD</span>
+              </div>
+              <div id="cam-tips-grid" class="cam-tips-grid"></div>
+            </div>
+          </div>
+        </div>
+
         <div id="drawer-panel-calibration" class="drawer-pane" role="tabpanel" data-drawer-panel="calibration">
           <section id="calibration-panel" class="calibration-panel">
             <div class="drawer-subhead">
@@ -155,6 +186,6 @@
   </main>
 
   <div id="toast-stack" class="toast-stack" aria-live="assertive"></div>
-  <script src="app.js?v=10" defer></script>
+  <script src="app.js?v=13" defer></script>
 </body>
 </html>

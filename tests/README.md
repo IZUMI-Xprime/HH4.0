@@ -47,17 +47,9 @@ bash tests/firmware/run_firmware_tests.sh
 | 15 | Protocol validation, telemetry, events, logging | `test_invalid_commands_and_calibration_gating_direct`, `test_command_validation_and_manual_control`, `test_session_logging_records_commands_telemetry_and_events`, firmware `testProtocolValidationTelemetryEvents` |
 | 16 | Digital twin mapping, URDF, read-only feed | `tests/digital_twin/test_twin.py`, `test_twin_read_only_feed_mapping_and_static_assets` |
 
-## Known environment limits
+## Current verified status
 
-- **Firmware host harness**: compiles with MinGW `g++ -std=c++17 -Wall -Wextra
-  -Werror`. On the development machine Windows Application Control
-  intermittently blocked the freshly built `.exe`/`.dll` (`WinError 4551`);
-  the harness was executed by loading the test library as a Python extension
-  copy and passed **12,791 / 12,791 checks**. The script retries briefly and
-  falls back to the executable; on an unrestricted machine it runs directly.
-- **MediaPipe**: the real detector test is skipped when the native library
-  cannot load (`WinError 4551`). Synthetic vision tests run normally.
-- **ROS 2**: not installed; the bridge and launch file were syntax-checked and
-  the mapping is unit-tested, but `colcon`/`ros2 launch` were not run.
-- **Hardware**: no board, servos or webcam were available. All hardware
-  behavior is verified in simulation only.
+- **Python suites**: **51 passed** (`tests/simulation`, `tests/protocol`, `tests/vision`, `tests/digital_twin`).
+- **Firmware host harness**: compiled cleanly with MinGW `g++ -std=c++17 -Wall -Wextra -Werror` and passed **12,801 / 12,801 checks** via `tests/firmware/run_firmware_tests.sh`.
+- **Hardware & webcam**: PlatformIO upload & live telemetry verified on **ESP32-C6 (`COM8`) + Servo 1** with full `0–180°` limits, and live PC webcam (`USB2.0 HD UVC WebCam`) + MediaPipe 21-point 3D tracking verified across mode transitions.
+- **ROS 2**: not installed on this Windows host; the bridge and launch file were syntax-checked and mapping is unit-tested, while `colcon build` / `ros2 launch` remain to be run on a ROS 2 machine.

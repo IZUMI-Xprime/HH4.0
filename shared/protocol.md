@@ -171,6 +171,9 @@ Per finger:
 | `POST /api/poses` | Save `{name, angles[5], fractions?}`; name `[A-Za-z0-9_-]{1,23}`, not built-in. |
 | `DELETE /api/poses/{name}` | Delete a saved pose. |
 | `GET /api/twin/mapping` | `joint_mapping.yaml` plus `simulated`. |
+| `GET /api/vision/status` | Live CV status (`active`, `camera_mode`, `pose`, `wrist`, `flexions`, `tips`); `STANDBY` when mode != `CAMERA`. |
+| `GET /api/vision/frame` | Latest annotated CV JPEG frame (`200 image/jpeg` in `CAMERA` mode, `204` otherwise). |
+| `GET /api/vision/stream` | Multipart MJPEG stream while controller is in `CAMERA` mode. |
 | `GET /docs` | FastAPI OpenAPI UI. |
 
 Dashboard WebSocket frames:
@@ -181,9 +184,11 @@ Dashboard WebSocket frames:
   `{"type":"telemetry","data":{...},"health":{...}}`, `{"type":"event",...}`,
   `{"type":"device_status",...}`, `{"type":"pong"}`.
 
-`/ws/vision` accepts raw protocol commands (no `type` wrapper) and returns raw
-controller responses. `/ws/twin` sends `hello`, `telemetry` and
-`device_status`, answers `ping`, and rejects everything else with
+`/ws/vision` accepts raw protocol commands (no `type` wrapper) plus
+`vision_frame` JPEG preview updates (accepted only when controller mode is
+`CAMERA`; `262144`-byte WS cap), returns raw controller responses (including
+`mode` on `PING` `pong`), and forces `source=camera`. `/ws/twin` sends `hello`,
+`telemetry` and `device_status`, answers `ping`, and rejects everything else with
 `INVALID_COMMAND`.
 
 ## 7. Events

@@ -7,6 +7,7 @@ simulated=true.
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from pathlib import Path
@@ -71,6 +72,8 @@ def test_health_five_fingers_and_independent_channels(backend):
         assert f["commanded_position"] == pytest.approx(f["estimated_position"])
         assert f["current"] >= 0.0
         assert f["max_angle"] > f["min_angle"]
+        assert f["min_angle"] == pytest.approx(0.0)
+        assert f["max_angle"] == pytest.approx(180.0)
         assert f["open_angle"] >= f["min_angle"] and f["open_angle"] <= f["max_angle"]
         assert f["closed_angle"] >= f["min_angle"] and f["closed_angle"] <= f["max_angle"]
         expected = by_id[f["id"]]
@@ -231,6 +234,58 @@ def test_dashboard_and_vision_websocket_channels(backend):
         t = wait_telemetry(client, lambda x: x["estop"] is True)
         assert t["mode"] == "SAFE"
         assert all(not f["enabled"] for f in t["fingers"])
+
+
+def test_vision_endpoints_gated_to_camera_mode(backend):
+    client, _ = backend
+    fake_jpg = b"\xff\xd8\xff\xd9"
+    fake_b64 = base64.b64encode(fake_jpg).decode("ascii")
+
+    # Wait for initial telemetry so mode is known (SAFE).
+    wait_telemetry(client, lambda x: x.get("mode") == "SAFE")
+
+    with client.websocket_connect("/ws/vision") as vws:
+        # Outside CAMERA mode, vision frames are not served or reported active.
+        vws.send_json({"type": "vision_frame", "jpeg": fake_b64, "pose": "OPEN", "hand": True})
+        vws.send_json({"command": "PING"})
+        assert vws.receive_json()["type"] == "pong"
+
+        st = client.get("/api/vision/status").json()
+        assert st["active"] is False
+        assert st["camera_mode"] is False
+        assert st["mode"] == "SAFE"
+        assert st["pose"] == "STANDBY"
+        assert client.get("/api/vision/frame").status_code == 204
+
+        assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
+        st = client.get("/api/vision/status").json()
+        assert st["active"] is False
+        assert st["mode"] == "MANUAL"
+        assert client.get("/api/vision/frame").status_code == 204
+
+        # In CAMERA mode, vision frames are accepted and served.
+        assert cmd(client, {"command": "SET_MODE", "mode": "CAMERA"})["ok"]
+        vws.send_json({"type": "vision_frame", "jpeg": fake_b64, "pose": "POINTING", "hand": True})
+        vws.send_json({"command": "PING"})
+        pong = vws.receive_json()
+        assert pong["type"] == "pong" and pong.get("mode") == "CAMERA"
+
+        st = client.get("/api/vision/status").json()
+        assert st["active"] is True
+        assert st["camera_mode"] is True
+        assert st["mode"] == "CAMERA"
+        assert st["pose"] == "POINTING"
+        fr = client.get("/api/vision/frame")
+        assert fr.status_code == 200
+        assert fr.content == fake_jpg
+
+        # Switching away from CAMERA clears/hides the camera feed immediately.
+        assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
+        st = client.get("/api/vision/status").json()
+        assert st["active"] is False
+        assert st["camera_mode"] is False
+        assert st["pose"] == "STANDBY"
+        assert client.get("/api/vision/frame").status_code == 204
 
 
 def test_individual_and_simultaneous_finger_movement_and_jog(backend):

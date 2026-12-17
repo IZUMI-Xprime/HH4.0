@@ -39,6 +39,9 @@
     cards: new Map(),
     calibrationRows: new Map(),
     calibrationVisible: false,
+    cameraViewVisible: false,
+    cameraPollTimer: null,
+    cameraInFlight: false,
     activeDrawerTab: "gestures",
     selectedGrip: "normal",
     lastBannerSignature: "",
@@ -379,6 +382,22 @@
     if (state.lastMode !== mode) {
       state.lastMode = mode;
       $$("#mode-selector button").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+      syncCameraViewVisibility();
+      if (mode === "CAMERA") {
+        setDrawerTab("camera");
+      } else {
+        stopCameraPolling();
+        renderCameraStandby(mode);
+        if (state.activeDrawerTab === "camera") {
+          setDrawerTab("gestures");
+        }
+      }
+    } else {
+      syncCameraViewVisibility();
+      if (mode !== "CAMERA" && state.cameraPollTimer) {
+        stopCameraPolling();
+        renderCameraStandby(mode);
+      }
     }
 
     const estopBtn = $("#btn-estop");
@@ -1007,6 +1026,7 @@
         const mode = btn.dataset.mode;
         const ok = await setMode(mode);
         if (ok && mode === "CALIBRATION") showCalibrationPanel(true);
+        if (ok && mode === "CAMERA") setDrawerTab("camera");
         if (ok && mode === "DIGITAL_TWIN") {
           toast("DIGITAL TWIN MODE", "Twin mode is read-only for motion. Open /twin/ to view the placeholder 3D hand.", "info", 5000);
         }
@@ -1074,6 +1094,12 @@
     $("#btn-calibration").addEventListener("click", () => {
       showCalibrationPanel(!state.calibrationVisible);
     });
+    const camViewBtn = $("#btn-camera-view");
+    if (camViewBtn) {
+      camViewBtn.addEventListener("click", () => {
+        setDrawerTab(state.cameraViewVisible ? "gestures" : "camera");
+      });
+    }
     $("#btn-close-calibration").addEventListener("click", () => {
       showCalibrationPanel(false);
     });
@@ -1284,7 +1310,224 @@
   /* ---------------------------------------------------------------------
    * Calibration rows
    * ------------------------------------------------------------------- */
+  /* ---------------------------------------------------------------------
+   * Camera View (CV live feed + fingertip / pointing telemetry)
+   * ------------------------------------------------------------------- */
+  function buildCameraTipCards() {
+    const grid = $("#cam-tips-grid");
+    if (!grid || grid.children.length === 5) return;
+    grid.innerHTML = "";
+    const labels = [
+      ["T", "Thumb"],
+      ["I", "Index"],
+      ["M", "Middle"],
+      ["R", "Ring"],
+      ["L", "Little"],
+    ];
+    for (const [short, full] of labels) {
+      const card = document.createElement("div");
+      card.className = "cam-tip-card";
+      card.innerHTML = `
+        <div class="cam-tip-head"><span>${short} · ${full}</span><span class="cam-tip-pct">—</span></div>
+        <div class="cam-tip-bar"><span></span></div>
+        <div class="cam-tip-coord">tip (—, —)</div>
+      `;
+      grid.appendChild(card);
+    }
+  }
+
+  function isCameraMode() {
+    return Boolean(state.telemetry && state.telemetry.mode === "CAMERA");
+  }
+
+  function renderCameraStandby(modeLabel) {
+    const mode = modeLabel || (state.telemetry && state.telemetry.mode) || "SAFE";
+    const img = $("#camera-stream");
+    const offline = $("#camera-offline");
+    if (img) {
+      img.onload = null;
+      img.removeAttribute("src");
+      img.classList.add("hidden");
+    }
+    if (offline) {
+      offline.classList.remove("hidden");
+      const title = offline.querySelector("strong");
+      const desc = offline.querySelector("span");
+      if (mode === "CAMERA") {
+        if (title) title.textContent = "Waiting for CV Camera Feed";
+        if (desc) desc.innerHTML = "Run <code>python vision/main.py --start-tracking</code> to stream live 21-landmark CV and fingertips.";
+      } else {
+        if (title) title.textContent = `Camera Off (${mode} mode)`;
+        if (desc) desc.textContent = "Webcam and CV tracking are active only in Camera mode.";
+      }
+    }
+    updateCameraTelemetry({
+      active: false,
+      connected: false,
+      camera_mode: mode === "CAMERA",
+      mode,
+      pose: mode === "CAMERA" ? "OFFLINE" : "STANDBY",
+      detector: "—",
+      hand: false,
+      handedness: "--",
+      confidence: 0,
+      occluded: false,
+      wrist: null,
+      flexions: null,
+      tips: [],
+    });
+  }
+
+  function startCameraPolling() {
+    buildCameraTipCards();
+    if (!isCameraMode()) {
+      stopCameraPolling();
+      renderCameraStandby();
+      return;
+    }
+    if (state.cameraPollTimer) return;
+    const poll = async () => {
+      if (!state.cameraViewVisible || !isCameraMode()) {
+        stopCameraPolling();
+        renderCameraStandby();
+        return;
+      }
+      if (state.cameraInFlight) return;
+      state.cameraInFlight = true;
+      try {
+        const res = await fetch("/api/vision/status", { cache: "no-store" });
+        if (res.ok) {
+          const st = await res.json();
+          if (st.camera_mode === false) {
+            renderCameraStandby(st.mode);
+            return;
+          }
+          updateCameraTelemetry(st);
+          const img = $("#camera-stream");
+          const offline = $("#camera-offline");
+          if (st.active && img && offline) {
+            img.onload = () => {
+              if (!isCameraMode()) return;
+              img.classList.remove("hidden");
+              offline.classList.add("hidden");
+            };
+            img.src = `/api/vision/frame?t=${Date.now()}`;
+          } else {
+            if (img) {
+              img.onload = null;
+              img.removeAttribute("src");
+              img.classList.add("hidden");
+            }
+            if (offline) {
+              offline.classList.remove("hidden");
+              const title = offline.querySelector("strong");
+              const desc = offline.querySelector("span");
+              if (title) title.textContent = "Waiting for CV Camera Feed";
+              if (desc) desc.innerHTML = "Run <code>python vision/main.py --start-tracking</code> to stream live 21-landmark CV and fingertips.";
+            }
+          }
+        }
+      } catch (_err) {
+        // Keep UI responsive if vision poll misses a tick.
+      } finally {
+        state.cameraInFlight = false;
+      }
+    };
+    poll();
+    state.cameraPollTimer = window.setInterval(poll, 100);
+  }
+
+  function stopCameraPolling() {
+    if (state.cameraPollTimer) {
+      window.clearInterval(state.cameraPollTimer);
+      state.cameraPollTimer = null;
+    }
+  }
+
+  function updateCameraTelemetry(st) {
+    const statusBadge = $("#cam-status-badge");
+    const poseBadge = $("#cam-pose-badge");
+    const detBadge = $("#cam-detector-badge");
+    const handBadge = $("#cam-hand-badge");
+    const wristVal = $("#cam-wrist-val");
+    const occBadge = $("#cam-occ-badge");
+
+    const inCam = st.camera_mode !== false && isCameraMode();
+    if (statusBadge) {
+      statusBadge.textContent = !inCam
+        ? "OFF"
+        : (st.active ? (st.simulated ? "SIMULATED" : "LIVE") : (st.connected ? "CONNECTING" : "OFFLINE"));
+      statusBadge.className = `badge ${inCam && st.active ? (st.simulated ? "sim" : "ok") : ""}`.trim();
+    }
+    if (poseBadge) {
+      const pose = !inCam ? "STANDBY" : (st.pose || (st.active ? "NO_HAND" : "OFFLINE"));
+      poseBadge.textContent = pose;
+      poseBadge.className = `badge ${pose === "POINTING" ? "ok" : (pose === "NO_HAND" || pose === "OFFLINE" || pose === "STANDBY") ? "" : "info"}`.trim();
+    }
+    if (detBadge) detBadge.textContent = st.detector || "—";
+    if (handBadge) {
+      handBadge.textContent = !inCam ? "camera off" : (st.hand ? `${st.handedness || "?"} ${Number(st.confidence || 0).toFixed(2)}` : "no hand");
+    }
+    if (wristVal) {
+      if (st.wrist) {
+        wristVal.textContent = `P ${Number(st.wrist.pitch).toFixed(0)}° · R ${Number(st.wrist.roll).toFixed(0)}° · Y ${Number(st.wrist.yaw).toFixed(0)}°`;
+      } else {
+        wristVal.textContent = "P — · R — · Y —";
+      }
+    }
+    if (occBadge) {
+      occBadge.classList.toggle("hidden", !st.occluded);
+      if (st.occluded) occBadge.className = "badge warn";
+    }
+
+    const grid = $("#cam-tips-grid");
+    if (!grid) return;
+    const cards = Array.from(grid.children);
+    const flexions = Array.isArray(st.flexions) ? st.flexions : null;
+    const tips = Array.isArray(st.tips) ? st.tips : null;
+    cards.forEach((card, i) => {
+      const isPointing = st.pose === "POINTING" && i === 1;
+      card.classList.toggle("pointing", isPointing);
+      const pctEl = card.querySelector(".cam-tip-pct");
+      const barEl = card.querySelector(".cam-tip-bar > span");
+      const coordEl = card.querySelector(".cam-tip-coord");
+      if (flexions && flexions[i] != null) {
+        const pct = Math.round(clamp(Number(flexions[i]), 0, 1) * 100);
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (barEl) barEl.style.width = `${pct}%`;
+      } else {
+        if (pctEl) pctEl.textContent = "—";
+        if (barEl) barEl.style.width = "0%";
+      }
+      if (coordEl) {
+        if (tips && Array.isArray(tips[i]) && tips[i].length >= 2) {
+          coordEl.textContent = `(${Number(tips[i][0]).toFixed(2)}, ${Number(tips[i][1]).toFixed(2)})`;
+        } else {
+          coordEl.textContent = "tip (—, —)";
+        }
+      }
+    });
+  }
+
+  function syncCameraViewVisibility() {
+    const inCam = isCameraMode();
+    const camViewBtn = $("#btn-camera-view");
+    const camTabBtn = $("#tab-btn-camera");
+    const camPane = $("#drawer-panel-camera");
+    if (camViewBtn) camViewBtn.classList.toggle("hidden", !inCam);
+    if (camTabBtn) camTabBtn.classList.toggle("hidden", !inCam);
+    if (camPane) camPane.classList.toggle("hidden", !inCam);
+    const expanded = inCam && state.activeDrawerTab === "camera";
+    const wb = $(".workbench");
+    if (wb) wb.classList.toggle("camera-expanded", expanded);
+    const drawer = $(".bottom-drawer");
+    if (drawer) drawer.classList.toggle("camera-active", expanded);
+  }
+
   function setDrawerTab(tabName) {
+    if (tabName === "camera" && !isCameraMode()) {
+      tabName = "gestures";
+    }
     state.activeDrawerTab = tabName;
     $$("[data-drawer-tab]").forEach((btn) => {
       const active = btn.dataset.drawerTab === tabName;
@@ -1295,8 +1538,20 @@
       pane.classList.toggle("active", pane.dataset.drawerPanel === tabName);
     });
     state.calibrationVisible = tabName === "calibration";
+    state.cameraViewVisible = tabName === "camera" && isCameraMode();
+    syncCameraViewVisibility();
     const calBtn = $("#btn-calibration");
     if (calBtn) calBtn.textContent = state.calibrationVisible ? "Hide calibration" : "Calibration";
+    const camBtn = $("#btn-camera-view");
+    if (camBtn) camBtn.textContent = state.cameraViewVisible ? "Compact Camera" : "Camera View";
+    if (state.cameraViewVisible) startCameraPolling();
+    else {
+      stopCameraPolling();
+      renderCameraStandby();
+    }
+    if (window.requestAnimationFrame) {
+      window.requestAnimationFrame(() => state.cards.forEach((c) => drawSparkline(c.id)));
+    }
   }
 
   function showCalibrationPanel(visible) {
@@ -1399,6 +1654,9 @@
    * Boot
    * ------------------------------------------------------------------- */
   function boot() {
+    buildCameraTipCards();
+    renderCameraStandby("SAFE");
+    syncCameraViewVisibility();
     bindStaticControls();
     connect();
     addEventLine("dashboard UI ready; waiting for backend", "");

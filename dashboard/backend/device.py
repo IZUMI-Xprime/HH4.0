@@ -162,7 +162,7 @@ class DeviceManager:
             now_ms = int(time.monotonic() * 1000)
             response = self.sim.handle_command(message, now_ms)
             self._emit_sim_events()
-            if command in ("GET_STATUS", "GET_CURRENT") and response.get("ok"):
+            if command in ("GET_STATUS", "GET_CURRENT", "SET_MODE", "EMERGENCY_STOP", "CLEAR_ESTOP") and response.get("ok"):
                 self._emit_sim_telemetry(now_ms)
             return response
 
@@ -185,6 +185,11 @@ class DeviceManager:
         except asyncio.TimeoutError:
             self._pending.pop(internal_id, None)
             return error_response(command, "TIMEOUT", "controller did not answer in time")
+        if isinstance(response, dict) and response.get("ok") and isinstance(self.latest_telemetry, dict):
+            if command == "SET_MODE" and isinstance(message.get("mode"), str):
+                self.latest_telemetry = {**self.latest_telemetry, "mode": str(message["mode"])}
+            elif command == "EMERGENCY_STOP":
+                self.latest_telemetry = {**self.latest_telemetry, "mode": "SAFE", "estop": True}
         return response
 
     # -- real-device worker thread ----------------------------------------

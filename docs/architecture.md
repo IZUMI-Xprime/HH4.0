@@ -65,12 +65,17 @@ Boot state: `SAFE`, all fingers disabled/relaxed, no PWM until enabled.
 
 ## Vision
 
-- `hand_tracker.py` wraps MediaPipe Hand Landmarker; `finger_angle.py` computes
-  geometric joint-angle flexion for the five fingers; `calibration.py` stores
-  two-point open/closed calibration; `motion_mapper.py` applies mapping,
-  inversion, EMA smoothing, deadband, slew limiting, loss timeout and recovery
-  frames; `communication.py` sends `SET_POSITIONS` / `STOP` /
-  `EMERGENCY_STOP` over backend WebSocket, direct serial or direct TCP.
+- `hand_tracker.py` wraps MediaPipe Hand Landmarker (with automatic
+  `OpenCVHandDetector` contour fallback, built-in PC webcam selection, and
+  fingertip/`POINTING` overlay); `finger_angle.py` computes a 3D wrist/palm
+  frame (`WristFrame`) and 3D joint-angle flexion + thumb opposition;
+  `calibration.py` stores two-point open/closed calibration; `motion_mapper.py`
+  applies mapping, inversion, EMA smoothing, deadband, slew limiting, loss
+  timeout and recovery frames; `communication.py` sends `SET_POSITIONS` /
+  `STOP` / `EMERGENCY_STOP` / `PING` and CV preview JPEGs over backend
+  WebSocket, direct serial or direct TCP.
+- Camera gating: `camera.only_in_camera_mode: true` keeps the webcam closed
+  unless the controller is in `CAMERA` mode.
 - Loss of hand: after `loss_timeout_s`, the mapper applies `hold` (keep last
   command) or `stop` (send `STOP` once). Recovery requires `recovery_frames`
   valid frames.
@@ -85,8 +90,10 @@ Boot state: `SAFE`, all fingers disabled/relaxed, no PWM until enabled.
   link (`device.py`). Modes: `simulate`, `serial`, `tcp`.
 - `sim_hand.py` is a protocol-compatible simulator with `simulated: true`.
 - `/ws/dashboard` for the browser, `/ws/vision` for the camera app (forced
-  `source=camera`, restricted command set), `/ws/twin` read-only feed.
-- REST: health, config, telemetry, command, poses, twin mapping.
+  `source=camera`, restricted command set, plus `vision_frame` JPEG previews),
+  `/ws/twin` read-only feed.
+- REST: health, config, telemetry, command, poses, twin mapping, and mode-gated
+  `/api/vision/status`, `/api/vision/frame`, `/api/vision/stream`.
 - `persistence.py`: JSONL session logging, pose store, advisory finger health
   flags (`persistent_overload`, `high_movement_current`,
   `unusual_idle_current`, `possible_disconnected_actuator`).
@@ -104,7 +111,9 @@ Dependency-free HTML/CSS/JS (`dashboard/frontend/`):
   open-loop state; shows a permanent open-loop notice.
 - Global controls: open/close/stop/relax/enable all, reset faults, grip
   profile, camera loss behavior, e-stop and clear e-stop.
-- Gesture library, saved poses, calibration panel, session event feed.
+- Gesture library, saved poses, calibration panel, mode-exclusive Camera View
+  (hidden outside `CAMERA` mode; expands in `CAMERA` mode while constraining
+  motor control cards), session event feed.
 - Simulation watermark when telemetry has `simulated: true`.
 
 ## Digital twin

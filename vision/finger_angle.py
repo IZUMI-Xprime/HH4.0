@@ -233,7 +233,10 @@ def compute_wrist_frame(
     yaw_deg = float(np.degrees(yaw_rad))
 
     # Facing measures alignment between palm normal Z and camera Z axis [0, 0, -1].
+    # Use tilt_from_plane = acos(facing) in [0, 90] deg so palm-vs-back Z sign
+    # never triggers a false 180-deg occlusion spike.
     facing = float(abs(z_axis[2]))
+    tilt_deg = float(np.degrees(math.acos(max(0.0, min(1.0, facing)))))
     key_vis = float(np.min(vis[[0, 5, 9, 13, 17]]))
 
     # Tilt / occlusion confidence check.
@@ -245,7 +248,7 @@ def compute_wrist_frame(
     elif key_vis < float(min_landmark_visibility):
         occluded = True
         reason = "low_visibility"
-    elif facing < float(min_palm_facing) or abs(pitch_deg) > float(max_tilt_deg) or abs(yaw_deg) > float(max_tilt_deg):
+    elif facing < float(min_palm_facing) or tilt_deg > float(max_tilt_deg):
         occluded = True
         reason = "edge_on_tilt"
 
@@ -386,6 +389,82 @@ def _rotate_xyz(pts: np.ndarray, pitch_deg: float, roll_deg: float, yaw_deg: flo
     return pts @ rot.T
 
 
+def synthetic_hand_from_flexions(
+    amounts: Sequence[float],
+    pitch_deg: float = 0.0,
+    roll_deg: float = 0.0,
+    yaw_deg: float = 0.0,
+    handedness: str = "Right",
+    wrist_xy: Sequence[float] = (0.50, 0.78),
+    scale: float = 2.6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate 21x3 normalized image landmarks and 3D world landmarks from 5 finger flexions.
+
+    ``amounts`` gives [thumb, index, middle, ring, little] curl in [0, 1].
+    """
+    if len(amounts) != 5:
+        raise ValueError("expected five finger flexion values")
+    f_vals = [float(np.clip(v, 0.0, 1.0)) for v in amounts]
+
+    world = np.zeros((21, 3), dtype=float)
+    world[0] = np.array([0.0, 0.0, 0.0])
+
+    # Thumb: CMC(1), MCP(2), IP(3), TIP(4).
+    t_amt = f_vals[0]
+    cmc = np.array([-0.028, -0.022, -0.004])
+    world[1] = cmc
+    thumb_lengths = (0.032, 0.026, 0.022)
+    thumb_open_dir = np.array([-0.68, -0.73, -0.05])
+    thumb_open_dir /= np.linalg.norm(thumb_open_dir)
+    thumb_bends = (
+        np.array([0.35, -0.80, -0.48]),
+        np.array([0.78, -0.25, -0.57]),
+        np.array([0.65, 0.55, -0.52]),
+    )
+    p = cmc.copy()
+    for k in range(3):
+        closed_d = thumb_bends[k] / np.linalg.norm(thumb_bends[k])
+        d = thumb_open_dir * (1.0 - t_amt) + closed_d * t_amt
+        d /= max(float(np.linalg.norm(d)), 1e-9)
+        p = p + d * thumb_lengths[k]
+        world[2 + k] = p
+
+    # Four fingers: MCP(5,9,13,17) -> PIP -> DIP -> TIP.
+    finger_specs = [
+        (np.array([-0.026, -0.085, 0.000]), -0.10, (0.036, 0.026, 0.020)),  # index
+        (np.array([-0.004, -0.090, 0.002]),  0.00, (0.040, 0.029, 0.022)),  # middle
+        (np.array([ 0.018, -0.086, 0.001]),  0.08, (0.036, 0.026, 0.020)),  # ring
+        (np.array([ 0.038, -0.078, -0.001]), 0.16, (0.028, 0.021, 0.017)),  # little
+    ]
+    curl_angles_rad = np.radians([85.0, 175.0, 260.0])
+    for idx, (mcp, spread, lengths) in enumerate(finger_specs):
+        f_amt = f_vals[1 + idx]
+        start = 5 + idx * 4
+        world[start] = mcp
+        p = mcp.copy()
+        open_d = np.array([spread, -1.0, 0.0])
+        open_d /= np.linalg.norm(open_d)
+        for k in range(3):
+            theta = float(curl_angles_rad[k]) * f_amt
+            closed_d = np.array([spread * (1.0 - f_amt) * 0.3, -math.cos(theta), -math.sin(theta)])
+            closed_d /= np.linalg.norm(closed_d)
+            d = open_d * (1.0 - f_amt) + closed_d * f_amt
+            d /= max(float(np.linalg.norm(d)), 1e-9)
+            p = p + d * lengths[k]
+            world[start + 1 + k] = p
+
+    if str(handedness).strip().lower() == "left":
+        world[:, 0] *= -1.0
+
+    world_rot = _rotate_xyz(world, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg)
+
+    wrist_img = np.array([float(wrist_xy[0]), float(wrist_xy[1]), 0.0])
+    image = wrist_img + world_rot * float(scale)
+    image[:, 0] = np.clip(image[:, 0], 0.02, 0.98)
+    image[:, 1] = np.clip(image[:, 1], 0.02, 0.98)
+    return image, world_rot
+
+
 def synthetic_hand_3d(
     amount: float,
     pitch_deg: float = 0.0,
@@ -400,75 +479,14 @@ def synthetic_hand_3d(
         and sweeps the thumb into opposition across the palm.
       * ``pitch_deg``, ``roll_deg``, ``yaw_deg`` orient the wrist/palm frame.
     """
-    amount = float(np.clip(amount, 0.0, 1.0))
-
-    # Build canonical Right-hand 3D metric hand centered at wrist (0, 0, 0),
-    # fingers extending along -y (up), thumb on -x, palm normal along -z (toward camera).
-    world = np.zeros((21, 3), dtype=float)
-    world[0] = np.array([0.0, 0.0, 0.0])
-
-    # Thumb: CMC(1), MCP(2), IP(3), TIP(4).
-    # Open points outward/up-left (-x, -y); closed bends and opposes across palm (+x, -y, -z).
-    cmc = np.array([-0.028, -0.022, -0.004])
-    world[1] = cmc
-    thumb_lengths = (0.032, 0.026, 0.022)
-    thumb_open_dir = np.array([-0.68, -0.73, -0.05])
-    thumb_open_dir /= np.linalg.norm(thumb_open_dir)
-    # Cumulative curl bends inward toward +x and toward camera (-z) across palm.
-    thumb_bends = (
-        np.array([0.35, -0.80, -0.48]),
-        np.array([0.78, -0.25, -0.57]),
-        np.array([0.65, 0.55, -0.52]),
+    amt = float(np.clip(amount, 0.0, 1.0))
+    return synthetic_hand_from_flexions(
+        [amt, amt, amt, amt, amt],
+        pitch_deg=pitch_deg,
+        roll_deg=roll_deg,
+        yaw_deg=yaw_deg,
+        handedness=handedness,
     )
-    p = cmc.copy()
-    for k in range(3):
-        closed_d = thumb_bends[k] / np.linalg.norm(thumb_bends[k])
-        d = thumb_open_dir * (1.0 - amount) + closed_d * amount
-        d /= max(float(np.linalg.norm(d)), 1e-9)
-        p = p + d * thumb_lengths[k]
-        world[2 + k] = p
-
-    # Four fingers: MCP(5,9,13,17) -> PIP -> DIP -> TIP.
-    # Curling bends segments toward the palm side (-z) and back down (+y).
-    finger_specs = [
-        # mcp_xyz, open_spread_x, (prox, mid, dist) in meters
-        (np.array([-0.026, -0.085, 0.000]), -0.10, (0.036, 0.026, 0.020)),  # index
-        (np.array([-0.004, -0.090, 0.002]),  0.00, (0.040, 0.029, 0.022)),  # middle
-        (np.array([ 0.018, -0.086, 0.001]),  0.08, (0.036, 0.026, 0.020)),  # ring
-        (np.array([ 0.038, -0.078, -0.001]), 0.16, (0.028, 0.021, 0.017)),  # little
-    ]
-    # Segment curl angles in the (palm-forward -y, palm-normal -z) plane.
-    curl_angles_rad = np.radians([85.0, 175.0, 260.0])
-    for idx, (mcp, spread, lengths) in enumerate(finger_specs):
-        start = 5 + idx * 4
-        world[start] = mcp
-        p = mcp.copy()
-        open_d = np.array([spread, -1.0, 0.0])
-        open_d /= np.linalg.norm(open_d)
-        for k in range(3):
-            theta = float(curl_angles_rad[k]) * amount
-            # Curl in 3D: -y -> -z -> +y -> +z (true palmar flexion).
-            closed_d = np.array([spread * (1.0 - amount) * 0.3, -math.cos(theta), -math.sin(theta)])
-            closed_d /= np.linalg.norm(closed_d)
-            d = open_d * (1.0 - amount) + closed_d * amount
-            d /= max(float(np.linalg.norm(d)), 1e-9)
-            p = p + d * lengths[k]
-            world[start + 1 + k] = p
-
-    if str(handedness).strip().lower() == "left":
-        world[:, 0] *= -1.0
-
-    # Apply wrist orientation around wrist origin 0.
-    world_rot = _rotate_xyz(world, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg)
-
-    # Project into normalized [0, 1] image coordinates anchored at wrist (0.50, 0.78).
-    # Scale meters -> normalized image units (~2.8x fits hand cleanly inside [0.1, 0.9]).
-    scale = 2.6
-    wrist_img = np.array([0.50, 0.78, 0.0])
-    image = wrist_img + world_rot * scale
-    image[:, 0] = np.clip(image[:, 0], 0.02, 0.98)
-    image[:, 1] = np.clip(image[:, 1], 0.02, 0.98)
-    return image, world_rot
 
 
 def synthetic_hand(amount: float) -> np.ndarray:

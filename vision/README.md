@@ -14,17 +14,16 @@ the app downloads it from `tracking.model_url` in `vision/config.yaml`.
 
 ## Run
 
-Start the dashboard backend first (simulation or real hardware), select
-`CAMERA` mode and enable the fingers in the dashboard, then:
+Start the dashboard backend first (simulation or real hardware):
 
 ```bash
-# Real camera (default camera 0)
-python vision/main.py
-
-# Start tracking immediately
+# Built-in PC camera (stays OFF until controller enters CAMERA mode)
 python vision/main.py --start-tracking
 
-# No camera: synthetic landmarks (clearly labelled simulation)
+# Real camera (keep open even outside CAMERA mode)
+python vision/main.py --start-tracking --always-on
+
+# No camera: synthetic 21-landmark 3D hand (clearly labelled simulation)
 python vision/main.py --source synthetic --start-tracking --no-display --max-frames 150
 
 # Direct links instead of the backend
@@ -32,9 +31,9 @@ python vision/main.py --transport serial
 python vision/main.py --transport tcp
 ```
 
-Options: `--config`, `--source` (camera index, video path, MJPEG URL or
+Options: `--config`, `--source` (`pc`, camera index, video path, MJPEG URL or
 `synthetic`), `--transport backend|serial|tcp`, `--start-tracking`,
-`--no-display`, `--max-frames`, `--max-seconds`.
+`--no-display`, `--always-on`, `--max-frames`, `--max-seconds`.
 
 ## Preview controls
 
@@ -48,40 +47,46 @@ state and a `SIMULATION` banner in synthetic mode.
 
 ## Pipeline
 
-1. `hand_tracker.py` — MediaPipe Hand Landmarker, handedness/confidence filter.
-2. `finger_angle.py` — geometric joint-angle flexion for thumb..little.
+1. `hand_tracker.py` — Built-in PC camera selector, MediaPipe 21-point 3D/2D
+   Hand Landmarker, OpenCV contour fallback (`OpenCVHandDetector`), skeleton,
+   fingertips (`T, I, M, R, L`), and `POINTING` overlay.
+2. `finger_angle.py` — Local 3D wrist/palm coordinate frame (`WristFrame`),
+   invariant palm-tilt occlusion check, 3D bend & thumb opposition.
 3. `calibration.py` — two-point open/closed raw range, saved to
    `vision/calibration.json`.
 4. `motion_mapper.py` — human→servo mapping, inversion, EMA smoothing,
    deadband, slew limit, loss timeout, recovery frames, hold/stop safe behavior.
 5. `communication.py` — backend WebSocket (default), direct serial or TCP.
-   Sends `SET_POSITIONS`, `STOP`, `EMERGENCY_STOP`, `PING`.
+   Sends `SET_POSITIONS`, `STOP`, `EMERGENCY_STOP`, `PING`, and non-blocking
+   up-to-`640px` CV preview frames (`vision_frame`).
 
 ## Configuration
 
 `vision/config.yaml`:
 
-- `camera.source/width/height/mirror_preview`
-- `tracking.*` — model, confidence, handedness, sensitivity, deadband,
-  smoothing, slew rate, command rate, loss timeout, recovery frames, safe
-  behavior, preview window.
+- `camera.source/only_in_camera_mode/prefer_builtin/exclude_external/backend/width/height/mirror_preview`
+- `tracking.*` — model, confidence, `use_world_landmarks`, 3D wrist/occlusion
+  limits (`max_wrist_tilt_deg`, `min_palm_facing`, `min_palm_scale`), OpenCV
+  fallback options, sensitivity, deadband, smoothing, slew rate, command rate,
+  loss timeout, recovery frames, safe behavior, preview window.
 - `mapping.human_to_servo`, `mapping.invert`, `mapping.robot_config`
 - `calibration.file/samples/min_span/default_open/default_closed`
-- `transport.mode/backend_url/serial_port/baud/tcp_host/tcp_port`
+- `transport.mode/backend_url/serial_port/baud/tcp_host/tcp_port/heartbeat_s`
 
 ## Safety
 
 - The camera cannot switch modes. The operator must select `CAMERA` mode.
-- Loss of hand applies `hold` or `stop` after `loss_timeout_s`.
+- With `only_in_camera_mode: true` (default), the physical webcam stays closed
+  until the controller enters `CAMERA` mode.
+- Loss of hand or edge-on occlusion holds the last safe command (`hold`) or sends
+  `STOP` once (`stop`) after `loss_timeout_s`.
 - The firmware camera watchdog independently applies `hold`/`stop` after
   750 ms without camera commands.
 - Vision never sends manual commands; the backend forces `source=camera`.
 
-## Limits observed on the development machine
+## Verification on hardware
 
-- No webcam was available.
-- MediaPipe's native library was blocked by Windows Application Control
-  (`WinError 4551`), so real-hand detection could not run here. The synthetic
-  pipeline ran end-to-end against the simulated backend and moved all five
-  fingers with contact detected.
-- Run real camera tracking on an unrestricted machine.
+Verified live on the PC's built-in `USB2.0 HD UVC WebCam` with MediaPipe 21-point
+3D tracking: camera automatically powers ON/OFF across `SAFE`/`MANUAL` ↔
+`CAMERA` transitions, streams fingertip + `POINTING` frames to the dashboard,
+and holds steady across wrist rotations without false disconnects.

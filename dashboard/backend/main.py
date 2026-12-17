@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import math
 import os
 import sys
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -27,7 +29,7 @@ from typing import Any, Dict, Optional, Set
 import uvicorn
 import yaml
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -47,6 +49,7 @@ from persistence import (  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VISION_ALLOWED_COMMANDS = {"SET_POSITIONS", "STOP", "EMERGENCY_STOP", "PING"}
 MAX_WS_MESSAGE_BYTES = 65536
+MAX_VISION_WS_BYTES = 262144
 
 
 @dataclass
@@ -99,22 +102,29 @@ def make_app(settings: BackendSettings) -> FastAPI:
         poses = PoseStore(Path(settings.data_dir) / "poses.json")
         dashboards: Set[WebSocket] = set()
         twin_clients: Set[WebSocket] = set()
+        vision_clients: Set[WebSocket] = set()
 
         app.state.device = device
         app.state.logger = logger
         app.state.poses = poses
         app.state.dashboards = dashboards
         app.state.twin_clients = twin_clients
+        app.state.vision_clients = vision_clients
+        app.state.vision_frame = None
         app.state.log_path = str(log_path) if log_path else None
         app.state.settings = settings
 
         async def broadcaster() -> None:
             while True:
                 envelope = await outbound.get()
-                if isinstance(envelope, dict) and envelope.get("type") == "telemetry":
+                is_telemetry = isinstance(envelope, dict) and envelope.get("type") == "telemetry"
+                if is_telemetry:
+                    data = envelope.get("data")
+                    if isinstance(data, dict) and data.get("mode") != "CAMERA":
+                        app.state.vision_frame = None
                     envelope = {
                         **envelope,
-                        "health": compute_finger_health(envelope.get("data")),
+                        "health": compute_finger_health(data),
                         "received_at": utc_now(),
                     }
                 logger.log(envelope)
@@ -158,6 +168,13 @@ def make_app(settings: BackendSettings) -> FastAPI:
 
     async def send_json(ws: WebSocket, payload: Dict[str, Any]) -> None:
         await ws.send_text(json.dumps(payload, separators=(",", ":")))
+
+    def current_controller_mode() -> Optional[str]:
+        latest = app.state.device.latest_telemetry
+        if isinstance(latest, dict):
+            mode = latest.get("mode")
+            return str(mode) if mode else None
+        return None
 
     # -- REST API ----------------------------------------------------------
     @app.get("/api/health")
@@ -211,6 +228,8 @@ def make_app(settings: BackendSettings) -> FastAPI:
             raise HTTPException(status_code=400, detail="command must be a JSON object")
         logger.log({"kind": "command", "via": "rest", "message": payload})
         response = await device.request(payload)
+        if current_controller_mode() != "CAMERA":
+            app.state.vision_frame = None
         logger.log({"kind": "response", "via": "rest", "response": response})
         return JSONResponse(response)
 
@@ -261,6 +280,77 @@ def make_app(settings: BackendSettings) -> FastAPI:
             raise HTTPException(status_code=404, detail="pose not found")
         app.state.logger.log({"kind": "pose_deleted", "via": "rest", "name": name})
         return {"ok": True}
+
+    @app.get("/api/vision/status")
+    async def api_vision_status() -> Dict[str, Any]:
+        vf = app.state.vision_frame
+        connected = bool(app.state.vision_clients)
+        ctrl_mode = current_controller_mode()
+        if ctrl_mode != "CAMERA":
+            return {
+                "active": False,
+                "connected": connected,
+                "camera_mode": False,
+                "mode": ctrl_mode or "UNKNOWN",
+                "age_ms": None,
+                "hand": False,
+                "pose": "STANDBY",
+                "occluded": False,
+                "wrist": None,
+                "flexions": None,
+                "tips": [],
+            }
+        if not vf:
+            return {
+                "active": False,
+                "connected": connected,
+                "camera_mode": True,
+                "mode": ctrl_mode,
+                "age_ms": None,
+                "hand": False,
+                "pose": "OFFLINE",
+            }
+        age_ms = round((time.monotonic() - vf["updated_at"]) * 1000.0, 1)
+        active = age_ms < 2500.0
+        return {
+            "active": active,
+            "connected": connected,
+            "camera_mode": True,
+            "mode": ctrl_mode,
+            "age_ms": age_ms,
+            **vf.get("meta", {}),
+        }
+
+    @app.get("/api/vision/frame")
+    async def api_vision_frame() -> Response:
+        if current_controller_mode() != "CAMERA":
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        vf = app.state.vision_frame
+        if not vf or (time.monotonic() - vf["updated_at"]) > 5.0:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return Response(content=vf["jpeg"], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/vision/stream")
+    async def api_vision_stream() -> StreamingResponse:
+        async def generate():
+            last_ts = 0.0
+            while True:
+                if current_controller_mode() != "CAMERA":
+                    await asyncio.sleep(0.1)
+                    continue
+                vf = app.state.vision_frame
+                if vf and vf["updated_at"] != last_ts:
+                    last_ts = vf["updated_at"]
+                    jpg = vf["jpeg"]
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                        + jpg
+                        + b"\r\n"
+                    )
+                await asyncio.sleep(0.05)
+        return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
     # -- WebSocket: dashboard ---------------------------------------------
     @app.websocket("/ws/dashboard")
@@ -313,6 +403,8 @@ def make_app(settings: BackendSettings) -> FastAPI:
                     message = {k: v for k, v in frame.items() if k not in ("type", "request_id")}
                 logger.log({"kind": "command", "via": "dashboard", "request_id": request_id, "message": message})
                 response = await device.request(message)
+                if current_controller_mode() != "CAMERA":
+                    app.state.vision_frame = None
                 logger.log({"kind": "response", "via": "dashboard", "request_id": request_id, "response": response})
                 await send_json(ws, {"type": "response", "request_id": request_id, "response": response})
         except WebSocketDisconnect:
@@ -327,12 +419,14 @@ def make_app(settings: BackendSettings) -> FastAPI:
     async def ws_vision(ws: WebSocket) -> None:
         device: DeviceManager = app.state.device
         logger: SessionLogger = app.state.logger
+        vision_clients: Set[WebSocket] = app.state.vision_clients
         await ws.accept()
+        vision_clients.add(ws)
         logger.log({"kind": "vision_connected", "via": "ws"})
         try:
             while True:
                 raw = await ws.receive_text()
-                if len(raw.encode("utf-8", errors="replace")) > MAX_WS_MESSAGE_BYTES:
+                if len(raw.encode("utf-8", errors="replace")) > MAX_VISION_WS_BYTES:
                     await send_json(ws, error_response("", "INVALID_ARGUMENT", "message too large"))
                     continue
                 try:
@@ -343,8 +437,29 @@ def make_app(settings: BackendSettings) -> FastAPI:
                 if not isinstance(frame, dict):
                     await send_json(ws, error_response("", "INVALID_JSON", "frame must be an object"))
                     continue
-                if frame.get("type") == "vision_hello":
+                kind = frame.get("type")
+                if kind == "vision_hello":
                     logger.log({"kind": "vision_hello", "via": "ws", "simulated": bool(frame.get("simulated"))})
+                    continue
+                if kind == "vision_frame":
+                    if current_controller_mode() != "CAMERA":
+                        app.state.vision_frame = None
+                        continue
+                    b64 = frame.get("jpeg")
+                    if isinstance(b64, str) and b64:
+                        try:
+                            jpeg_bytes = base64.b64decode(b64, validate=True)
+                            meta = {k: v for k, v in frame.items() if k not in ("type", "jpeg")}
+                            app.state.vision_frame = {
+                                "jpeg": jpeg_bytes,
+                                "meta": meta,
+                                "updated_at": time.monotonic(),
+                            }
+                        except Exception:
+                            pass
+                    continue
+                if len(raw.encode("utf-8", errors="replace")) > MAX_WS_MESSAGE_BYTES:
+                    await send_json(ws, error_response("", "INVALID_ARGUMENT", "message too large"))
                     continue
                 command = frame.get("command")
                 if not isinstance(command, str) or command not in VISION_ALLOWED_COMMANDS:
@@ -357,12 +472,18 @@ def make_app(settings: BackendSettings) -> FastAPI:
                 forward["source"] = "camera"
                 logger.log({"kind": "command", "via": "vision", "message": forward})
                 response = await device.request(forward)
+                if command == "PING" and isinstance(response, dict) and response.get("type") == "pong":
+                    latest = device.latest_telemetry
+                    if isinstance(latest, dict) and "mode" in latest:
+                        response = {**response, "mode": latest["mode"]}
                 logger.log({"kind": "response", "via": "vision", "response": response})
                 await send_json(ws, response)
         except WebSocketDisconnect:
             pass
         except Exception as exc:
             logger.log({"kind": "vision_error", "via": "ws", "error": str(exc)})
+        finally:
+            vision_clients.discard(ws)
 
     # -- WebSocket: read-only digital twin feed ---------------------------
     @app.websocket("/ws/twin")

@@ -60,7 +60,9 @@ a:hover { text-decoration: underline; }
 .cal-row-status,
 .mini-badge,
 .graph-head,
-#footer-fw {
+#footer-fw,
+.cam-tip-coord,
+.cam-tip-pct {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -796,6 +798,151 @@ canvas.spark { width: 100%; height: 48px; display: block; }
 .event-line.warn { color: var(--amber); }
 .event-line.ok { color: var(--green); }
 
+/* ---------- camera view drawer pane ---------- */
+.camera-split {
+  display: grid;
+  grid-template-columns: minmax(340px, 1.45fr) minmax(290px, 1fr);
+  gap: 12px;
+  align-items: stretch;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.camera-stage {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #111827;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  height: 100%;
+}
+.camera-stream {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.camera-offline {
+  color: #e5e7eb;
+  text-align: center;
+  padding: 14px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.camera-offline code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #93c5fd;
+}
+.camera-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.cam-badges { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.cam-wrist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  font-size: 12px;
+}
+.cam-meta-label {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+.cam-tips-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  flex: 1;
+  align-content: start;
+}
+.cam-tip-card {
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  padding: 8px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cam-tip-card.pointing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cam-tip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.cam-tip-coord { font-size: 10px; color: var(--text-secondary); }
+.cam-tip-bar {
+  height: 5px;
+  border-radius: 2px;
+  background: #dde3e9;
+  overflow: hidden;
+}
+.cam-tip-bar > span {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+}
+
+/* ---------- expanded Camera Mode: constrain motor cards, maximize CV view ---------- */
+.workbench.camera-expanded .finger-card .slider-row,
+.workbench.camera-expanded .finger-card .set-row,
+.workbench.camera-expanded .finger-card .btn-row,
+.workbench.camera-expanded .finger-card .jog-block,
+.workbench.camera-expanded .finger-card .fc-foot {
+  display: none;
+}
+.workbench.camera-expanded .finger-card .fc-head {
+  padding: 4px 8px 4px 10px;
+}
+.workbench.camera-expanded .finger-card .fc-body {
+  padding: 4px 8px 5px 10px;
+  gap: 4px;
+}
+.workbench.camera-expanded .finger-card .pos-box {
+  padding: 2px 4px;
+}
+.workbench.camera-expanded .finger-card .pos-box .v {
+  font-size: 12px;
+}
+.workbench.camera-expanded .finger-card .pos-box .v.limits-val {
+  font-size: 9.5px;
+}
+.workbench.camera-expanded .finger-card .current-block {
+  padding: 4px 6px;
+}
+.workbench.camera-expanded .finger-card .current-main {
+  font-size: 14px;
+}
+.workbench.camera-expanded .finger-card .graph-wrap {
+  padding: 3px 5px 2px;
+}
+.workbench.camera-expanded .finger-card canvas.spark {
+  height: 26px;
+}
+
 /* ---------- toasts ---------- */
 .toast-stack {
   position: fixed;
@@ -849,9 +996,35 @@ canvas.spark { width: 100%; height: 48px; display: block; }
     overflow-y: auto;
     scrollbar-width: thin;
   }
+  .workbench.camera-expanded .finger-grid {
+    flex: none;
+  }
+  .workbench.camera-expanded .finger-card {
+    overflow: hidden;
+  }
   .bottom-drawer {
     flex: none;
     height: 162px;
+  }
+  .workbench.camera-expanded .bottom-drawer,
+  .workbench.camera-expanded .bottom-drawer.camera-active {
+    flex: 1;
+    height: auto;
+    min-height: 260px;
+  }
+  .workbench.camera-expanded .drawer-body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .workbench.camera-expanded #drawer-panel-camera.active {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  .workbench.camera-expanded .camera-stage {
+    min-height: 0;
   }
   .drawer-body {
     flex: 1;
@@ -903,6 +1076,13 @@ canvas.spark { width: 100%; height: 48px; display: block; }
   canvas.spark { height: 36px; }
   .fc-foot { padding: 3px 7px 3px 9px; }
   .bottom-drawer { height: 138px; }
+  .workbench.camera-expanded .bottom-drawer,
+  .workbench.camera-expanded .bottom-drawer.camera-active {
+    flex: 1;
+    height: auto;
+    min-height: 240px;
+  }
+  .workbench.camera-expanded .finger-card canvas.spark { height: 22px; }
   .drawer-tab { padding: 4px 9px; font-size: 11.5px; }
   .drawer-body { padding: 5px 8px; }
 }
@@ -914,6 +1094,14 @@ canvas.spark { width: 100%; height: 48px; display: block; }
   .jog-block .slider-label-row { display: none; }
   canvas.spark { height: 30px; }
   .bottom-drawer { height: 126px; }
+  .workbench.camera-expanded .bottom-drawer,
+  .workbench.camera-expanded .bottom-drawer.camera-active {
+    flex: 1;
+    height: auto;
+    min-height: 220px;
+  }
+  .workbench.camera-expanded .finger-card canvas.spark { height: 20px; }
+  .workbench.camera-expanded .finger-card .contact-row { margin-top: 2px; }
 }
 
 /* ---------- narrow screens: normal scrolling layout (<= 1080px) ---------- */
@@ -923,6 +1111,9 @@ canvas.spark { width: 100%; height: 48px; display: block; }
   .top-actions { margin-left: auto; flex-wrap: wrap; }
   .finger-grid { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   .gestures-poses-split { grid-template-columns: 1fr; }
+  .camera-split { grid-template-columns: 1fr; }
+  .camera-stage { min-height: 280px; }
+  .cam-tips-grid { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
   .calibration-rows { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
   .event-feed { max-height: 220px; overflow-y: auto; }
 }

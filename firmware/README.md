@@ -12,18 +12,24 @@ python -m platformio monitor -d firmware
 ```
 
 `platformio.ini` targets `espressif32@^8.0.0`, board `esp32-c6-devkitm-1`,
-`ARDUINO_USB_CDC_ON_BOOT=1` and `ARDUINO_USB_MODE=1`. UART0 pins GPIO16/17 are
-used by `Servo_3` and `I3`, so the firmware uses USB CDC for the protocol link.
+`ARDUINO_USB_CDC_ON_BOOT=1`, `ARDUINO_USB_MODE=1`, and `CORE_DEBUG_LEVEL=0`.
+UART0 pins GPIO16/17 are used by `Servo_3` and `I3`, so the firmware uses
+native USB CDC (`HWCDC` with `16 KB` TX / `2 KB` RX buffers) for the protocol
+link.
 
-The PlatformIO build succeeds on the development machine. **No physical board
-or servo was available, so flashing and hardware behavior were not tested.**
+Verified on hardware (**ESP32-C6 on `COM8`** + **Servo 1**): flashed via
+PlatformIO, validated clean JSON boot telemetry, eFuse-calibrated `ADC_6db`
+shunt sensing (`analogReadMilliVolts` with internal weak pull-down for open
+inputs), full `0.0°–180.0°` travel limits on all five channels, and live
+actuation. Full multi-finger mechanical/stall bench calibration remains
+to be completed on the assembled fingers.
 
 ## Layout
 
 | File | Purpose |
 |---|---|
 | `src/hardware_config.h` | Authoritative MCU, pin, shunt, ADC, PWM, transport constants. |
-| `src/config/finger_1..5.h` | Per-finger placeholder mechanical/current/PWM config. |
+| `src/config/finger_1..5.h` | Per-finger config (`0–180°` limits + placeholder open/closed/current defaults). |
 | `src/finger_config.*` | Config structs and validation. |
 | `src/types.*` | Enums, result codes, string conversions. |
 | `src/hal.h`, `src/hal_esp32.*` | Hardware abstraction (Arduino/ESP32 implementation). |
@@ -69,7 +75,7 @@ bash tests/firmware/run_firmware_tests.sh
 ```
 
 The harness compiles cleanly with `-std=c++17 -Wall -Wextra -Werror` and
-passed 12,791 / 12,791 checks when loaded as a Python extension copy. Windows
-Application Control intermittently blocked the freshly built `.exe`/`.dll`
-(`WinError 4551`) on the development machine; run the script on an unrestricted
-machine or in CI for direct execution.
+passed **12,801 / 12,801 checks** (`tests/firmware/run_firmware_tests.sh`). On
+hosts where Windows Application Control blocks direct `.exe` execution
+(`WinError 4551`), `run_firmware_tests.sh` automatically runs the compiled test
+DLL via `run_firmware_dll.py`.

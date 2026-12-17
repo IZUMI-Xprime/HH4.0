@@ -1,6 +1,7 @@
 #include "hal_esp32.h"
 
 #include <cstring>
+#include <driver/gpio.h>
 
 #include "ServoManager.h"
 #include "hardware_config.h"
@@ -37,15 +38,41 @@ void Esp32PwmOutput::detach() {
 // ADC
 // ---------------------------------------------------------------------------
 void Esp32AdcInput::beginPin(uint8_t pin) {
-    pinMode(pin, INPUT);
-    analogReadResolution(hw::kAdcResolutionBits);
-    // 6 dB attenuation: ESP32-C6 nominal 0..1.9 V, a good fit for the 0..0.40 V
-    // shunt signal at the conservative 0.70 A limit. See hardware_config.h.
+    static bool adc_globals_configured = false;
+    if (!adc_globals_configured) {
+        analogReadResolution(hw::kAdcResolutionBits);
+        // Set global attenuation before initializing channels so ESP32-C6
+        // curve-fitting eFuse calibration matches ADC_6db (0..1900 mV).
+        analogSetAttenuation(ADC_6db);
+        adc_globals_configured = true;
+    }
+    // Prime the channel via analogReadMilliVolts so periman attaches it to
+    // ESP32_BUS_TYPE_ADC_ONESHOT (do not call pinMode(INPUT), which detaches ADC).
+    (void)analogReadMilliVolts(pin);
     analogSetPinAttenuation(pin, ADC_6db);
+    // Keep a weak ~45 kohm internal pull-down enabled so an unconnected/bare
+    // controller board does not float CS_1..5 into false overcurrent faults,
+    // while adding only ~2% divider attenuation against the 1 kohm sense tap.
+    gpio_pulldown_en(static_cast<gpio_num_t>(pin));
 }
 
 uint16_t Esp32AdcInput::readRaw(uint8_t pin) {
-    return static_cast<uint16_t>(analogRead(pin));
+    // Average 4 fast eFuse-calibrated millivolt reads and scale to 0..4095
+    // against hw::kAdcFullScaleVolts so CurrentMonitor recovers calibrated Volts.
+    uint32_t mv_sum = 0;
+    constexpr uint8_t kSamples = 4;
+    for (uint8_t i = 0; i < kSamples; ++i) {
+        mv_sum += analogReadMilliVolts(pin);
+    }
+    const float mv = static_cast<float>(mv_sum) / static_cast<float>(kSamples);
+    const float full_scale_mv = hw::kAdcFullScaleVolts * 1000.0f;
+    if (full_scale_mv <= 0.0f) return 0;
+    float scaled = (mv / full_scale_mv) * static_cast<float>(hw::kAdcMaxCount);
+    if (scaled < 0.0f) scaled = 0.0f;
+    if (scaled > static_cast<float>(hw::kAdcMaxCount)) {
+        scaled = static_cast<float>(hw::kAdcMaxCount);
+    }
+    return static_cast<uint16_t>(scaled + 0.5f);
 }
 
 // ---------------------------------------------------------------------------
@@ -68,6 +95,13 @@ BridgeTransport::BridgeTransport(uint16_t tcp_port)
 }
 
 void BridgeTransport::begin(uint32_t serial_baud, const char* wifi_ssid, const char* wifi_password) {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+    // Allocate large HWCDC buffers before Serial.begin() so ~5 KB telemetry
+    // frames and 767-byte commands fit cleanly without truncation or blocking.
+    Serial.setRxBufferSize(2048);
+    Serial.setTxBufferSize(16384);
+    Serial.setTxTimeoutMs(10);
+#endif
     Serial.begin(serial_baud);
     wifi_configured_ = wifi_ssid != nullptr && wifi_ssid[0] != '\0';
     if (wifi_configured_) {
@@ -95,9 +129,6 @@ void BridgeTransport::service(uint32_t now_ms) {
 }
 
 void BridgeTransport::acceptClients() {
-    for (uint8_t i = 0; i < kMaxTcpClients; ++i) {
-        if (tcp_clients_[i]) return;  // keep one active command client at a time
-    }
     WiFiClient client = server_.accept();
     if (!client) return;
     for (uint8_t i = 0; i < kMaxTcpClients; ++i) {
@@ -106,9 +137,10 @@ void BridgeTransport::acceptClients() {
             tcp_clients_[i] = client;
             tcp_buf_[i].length = 0;
             tcp_buf_[i].overflow = false;
-            break;
+            return;
         }
     }
+    client.stop();
 }
 
 void BridgeTransport::pruneClients() {
@@ -189,7 +221,20 @@ int BridgeTransport::readLine(char* out, size_t maxLen) {
 
 void BridgeTransport::writeLine(const char* line) {
     if (line == nullptr) return;
+    const size_t len = std::strlen(line);
+    if (len == 0) return;
+
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+    // Only emit a complete JSON line if the HWCDC ring buffer can hold it all,
+    // preventing half-written frames or orphaned newlines on host backpressure.
+    if (Serial.availableForWrite() >= static_cast<int>(len + 1)) {
+        Serial.write(reinterpret_cast<const uint8_t*>(line), len);
+        Serial.write('\n');
+    }
+#else
     Serial.println(line);
+#endif
+
     for (uint8_t i = 0; i < kMaxTcpClients; ++i) {
         if (tcp_clients_[i] && tcp_clients_[i].connected()) {
             tcp_clients_[i].println(line);

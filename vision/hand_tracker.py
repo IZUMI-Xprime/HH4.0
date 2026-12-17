@@ -10,6 +10,7 @@ PC webcam, a video file, an MJPEG URL, or a synthetic 3D test source:
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ from finger_angle import (
     finger_flexions,
     synthetic_hand,
     synthetic_hand_3d,
+    synthetic_hand_from_flexions,
 )
 
 # Standard 21-point hand skeleton connections for drawing.
@@ -93,7 +95,6 @@ _EXTERNAL_CAM_KEYWORDS = (
     "esp32",
     "capture",
     "hdmi",
-    "usb2.0",
     "usb camera",
     "usb video",
 )
@@ -202,15 +203,18 @@ def _opencv_backend_flag(backend: str) -> int:
 def _open_capture(source: object, backend: str = "auto") -> Optional[cv2.VideoCapture]:
     if isinstance(source, int):
         flag = _opencv_backend_flag(backend)
-        cap = cv2.VideoCapture(source, flag)
-        if cap.isOpened():
-            return cap
-        cap.release()
-        if flag != int(cv2.CAP_ANY):
-            cap_any = cv2.VideoCapture(source, int(cv2.CAP_ANY))
-            if cap_any.isOpened():
-                return cap_any
-            cap_any.release()
+        for attempt in range(2):
+            cap = cv2.VideoCapture(source, flag)
+            if cap.isOpened():
+                return cap
+            cap.release()
+            if flag != int(cv2.CAP_ANY):
+                cap_any = cv2.VideoCapture(source, int(cv2.CAP_ANY))
+                if cap_any.isOpened():
+                    return cap_any
+                cap_any.release()
+            if attempt == 0:
+                time.sleep(0.25)
         return None
     cap = cv2.VideoCapture(source)
     if cap.isOpened():
@@ -224,7 +228,8 @@ def select_pc_camera(
     prefer_builtin: bool = True,
     exclude_external: bool = True,
     backend: str = "auto",
-) -> Tuple[int, str]:
+    return_capture: bool = False,
+) -> Tuple[int, str] | Tuple[int, str, Optional[cv2.VideoCapture]]:
     """Choose the PC's built-in camera index rather than an external/virtual camera."""
     devices = list_windows_camera_devices()
     scored_devices = [
@@ -232,7 +237,6 @@ def select_pc_camera(
         for i, d in enumerate(devices)
     ]
 
-    # Determine candidate index order from device classification first.
     if scored_devices and prefer_builtin:
         ordered = sorted(scored_devices, key=lambda item: (-item[2], item[0]))
         if exclude_external:
@@ -250,10 +254,14 @@ def select_pc_camera(
             continue
         cap = _open_capture(idx, backend=backend)
         if cap is not None:
-            cap.release()
             name = devices[idx]["name"] if idx < len(devices) else f"camera:{idx}"
+            if return_capture:
+                return idx, name, cap
+            cap.release()
             return idx, name
 
+    if return_capture:
+        return 0, (devices[0]["name"] if devices else "camera:0"), None
     return 0, (devices[0]["name"] if devices else "camera:0")
 
 
@@ -278,16 +286,19 @@ class OpenCVFrameSource:
         self.resolved_source: object = source
         self.device_name: str = ""
         self._cap: Optional[cv2.VideoCapture] = None
+        self._read_failures: int = 0
 
     def open(self) -> bool:
         raw = self.source
+        pre_opened: Optional[cv2.VideoCapture] = None
         if isinstance(raw, str):
             stripped = raw.strip()
             if stripped.lower() in ("pc", "builtin", "auto", ""):
-                idx, dev_name = select_pc_camera(
+                idx, dev_name, pre_opened = select_pc_camera(
                     prefer_builtin=self.prefer_builtin,
                     exclude_external=self.exclude_external,
                     backend=self.backend,
+                    return_capture=True,
                 )
                 source: object = idx
                 self.device_name = dev_name
@@ -296,10 +307,11 @@ class OpenCVFrameSource:
             else:
                 source = raw
         elif raw is None:
-            idx, dev_name = select_pc_camera(
+            idx, dev_name, pre_opened = select_pc_camera(
                 prefer_builtin=self.prefer_builtin,
                 exclude_external=self.exclude_external,
                 backend=self.backend,
+                return_capture=True,
             )
             source = idx
             self.device_name = dev_name
@@ -307,7 +319,7 @@ class OpenCVFrameSource:
             source = raw
 
         self.resolved_source = source
-        self._cap = _open_capture(source, backend=self.backend)
+        self._cap = pre_opened if pre_opened is not None else _open_capture(source, backend=self.backend)
         if self._cap is None or not self._cap.isOpened():
             if self._cap is not None:
                 self._cap.release()
@@ -326,7 +338,15 @@ class OpenCVFrameSource:
         if self._cap is None:
             return None
         ok, frame = self._cap.read()
-        return frame if ok else None
+        if ok and frame is not None:
+            self._read_failures = 0
+            return frame
+        self._read_failures += 1
+        if self._read_failures >= 20 and isinstance(self.resolved_source, int):
+            self._read_failures = 0
+            self.close()
+            self.open()
+        return None
 
     def close(self) -> None:
         if self._cap is not None:
@@ -415,6 +435,235 @@ def ensure_model(model_path: str | Path, model_url: str) -> Path:
         raise RuntimeError("hand landmarker model download failed or produced an empty file")
     print("[vision] model download complete")
     return path
+
+
+class OpenCVHandDetector:
+    """Pure-OpenCV + NumPy hand contour/palm fallback detector (no external DLLs).
+
+    Segments the hand in YCrCb + HSV skin space (with optional background
+    subtraction and HAND ZONE ROI), finds the inscribed palm center/radius via
+    distance transform, measures per-finger extension across five angular
+    sectors, and reconstructs 21 2D+3D landmarks compatible with the rest of
+    the vision pipeline.
+    """
+
+    def __init__(
+        self,
+        handedness: str = "Right",
+        min_area: int = 2200,
+        use_roi: bool = True,
+        roi_box: Tuple[float, float, float, float] = (0.04, 0.06, 0.62, 0.95),
+        smoothing_alpha: float = 0.45,
+    ) -> None:
+        self.handedness = handedness if handedness in ("Left", "Right") else "Right"
+        self.min_area = max(400, int(min_area))
+        self.use_roi = bool(use_roi)
+        self.roi_box = tuple(float(v) for v in roi_box)
+        self.smoothing_alpha = float(np.clip(smoothing_alpha, 0.1, 1.0))
+
+        self._bg_gray: Optional[np.ndarray] = None
+        self._ema_flex: Optional[np.ndarray] = None
+        self._ema_center: Optional[np.ndarray] = None
+        self._ema_radius: Optional[float] = None
+        self._last_contour: Optional[np.ndarray] = None
+        self._last_palm: Optional[Tuple[int, int, float]] = None
+        self._last_frame_shape: Optional[Tuple[int, int]] = None
+
+    def toggle_roi(self) -> bool:
+        self.use_roi = not self.use_roi
+        return self.use_roi
+
+    def capture_background(self, frame_bgr: np.ndarray) -> None:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        self._bg_gray = cv2.GaussianBlur(gray, (9, 9), 0)
+
+    def clear_background(self) -> None:
+        self._bg_gray = None
+
+    @property
+    def has_background(self) -> bool:
+        return self._bg_gray is not None
+
+    def _segment_hand(self, frame_bgr: np.ndarray) -> np.ndarray:
+        h, w = frame_bgr.shape[:2]
+        blurred = cv2.GaussianBlur(frame_bgr, (5, 5), 0)
+        ycrcb = cv2.cvtColor(blurred, cv2.COLOR_BGR2YCrCb)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+
+        mask_ycrcb = cv2.inRange(ycrcb, np.array([35, 131, 75]), np.array([255, 175, 130]))
+        mask_hsv1 = cv2.inRange(hsv, np.array([0, 22, 35]), np.array([25, 235, 255]))
+        mask_hsv2 = cv2.inRange(hsv, np.array([165, 22, 35]), np.array([180, 235, 255]))
+        mask = cv2.bitwise_and(mask_ycrcb, cv2.bitwise_or(mask_hsv1, mask_hsv2))
+
+        if self._bg_gray is not None and self._bg_gray.shape == (h, w):
+            gray = cv2.GaussianBlur(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+            diff = cv2.absdiff(gray, self._bg_gray)
+            _, fg = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+            mask = cv2.bitwise_and(mask, fg)
+
+        if self.use_roi:
+            x0 = max(0, int(self.roi_box[0] * w))
+            y0 = max(0, int(self.roi_box[1] * h))
+            x1 = min(w, int(self.roi_box[2] * w))
+            y1 = min(h, int(self.roi_box[3] * h))
+            roi_mask = np.zeros_like(mask)
+            if x1 > x0 and y1 > y0:
+                roi_mask[y0:y1, x0:x1] = 255
+            mask = cv2.bitwise_and(mask, roi_mask)
+
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+        return mask
+
+    def detect(self, frame_bgr: np.ndarray, timestamp_ms: int) -> List[HandObservation]:
+        del timestamp_ms
+        if frame_bgr is None or frame_bgr.size == 0:
+            self._last_contour = None
+            self._last_palm = None
+            return []
+
+        h, w = frame_bgr.shape[:2]
+        self._last_frame_shape = (h, w)
+        mask = self._segment_hand(frame_bgr)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            self._last_contour = None
+            self._last_palm = None
+            return []
+
+        best = max(contours, key=cv2.contourArea)
+        area = float(cv2.contourArea(best))
+        if area < float(self.min_area):
+            self._last_contour = None
+            self._last_palm = None
+            return []
+
+        # Compute distance transform inside bounding box for inscribed palm circle.
+        bx, by, bw, bh = cv2.boundingRect(best)
+        pad = 2
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(w, bx + bw + pad)
+        y1 = min(h, by + bh + pad)
+        sub_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        shifted = best - np.array([[[x0, y0]]])
+        cv2.drawContours(sub_mask, [shifted], -1, 255, -1)
+        dist = cv2.distanceTransform(sub_mask, cv2.DIST_L2, 5)
+        _, max_val, _, max_loc = cv2.minMaxLoc(dist)
+        palm_r = float(max_val)
+        if palm_r < 14.0:
+            self._last_contour = None
+            self._last_palm = None
+            return []
+
+        cx = float(x0 + max_loc[0])
+        cy = float(y0 + max_loc[1])
+
+        if self._ema_center is None:
+            self._ema_center = np.array([cx, cy], dtype=float)
+            self._ema_radius = palm_r
+        else:
+            a = 0.55
+            self._ema_center = a * np.array([cx, cy], dtype=float) + (1.0 - a) * self._ema_center
+            self._ema_radius = a * palm_r + (1.0 - a) * float(self._ema_radius or palm_r)
+        cx, cy = float(self._ema_center[0]), float(self._ema_center[1])
+        palm_r = float(self._ema_radius)
+
+        self._last_contour = best
+        self._last_palm = (int(cx), int(cy), palm_r)
+
+        # Estimate gentle palm roll from upper-contour centroid offset relative to palm center.
+        pts = best.reshape(-1, 2).astype(float)
+        dx = pts[:, 0] - cx
+        dy = pts[:, 1] - cy
+        upper = pts[dy < 0.25 * palm_r]
+        roll_deg = 0.0
+        if len(upper) >= 5:
+            ux = float(np.mean(upper[:, 0]) - cx)
+            uy = float(np.mean(upper[:, 1]) - cy)
+            if math.hypot(ux, uy) > 4.0:
+                roll_deg = float(np.clip(math.degrees(math.atan2(ux, -uy)) * 0.65, -30.0, 30.0))
+
+        # Angular sectors around up-direction (-90 deg + roll_deg) in raw webcam coords.
+        # For a Right hand facing the camera, thumb is on +x (positive angle); Left on -x.
+        angles = np.degrees(np.arctan2(dy, dx)) - (-90.0 + roll_deg)
+        angles = (angles + 180.0) % 360.0 - 180.0
+        dists_norm = np.hypot(dx, dy) / max(palm_r, 1.0)
+
+        if self.handedness == "Right":
+            # (min_deg, max_deg, r_closed, r_open) for thumb..little
+            sectors = (
+                (32.0, 118.0, 1.32, 2.15),   # thumb
+                (9.0, 32.0, 1.32, 2.35),     # index
+                (-9.0, 9.0, 1.32, 2.45),     # middle
+                (-28.0, -9.0, 1.30, 2.30),   # ring
+                (-65.0, -28.0, 1.24, 1.98),  # little
+            )
+        else:
+            sectors = (
+                (-118.0, -32.0, 1.32, 2.15),
+                (-32.0, -9.0, 1.32, 2.35),
+                (-9.0, 9.0, 1.32, 2.45),
+                (9.0, 28.0, 1.30, 2.30),
+                (28.0, 65.0, 1.24, 1.98),
+            )
+
+        raw_curls = np.zeros(5, dtype=float)
+        for idx, (a_lo, a_hi, r_closed, r_open) in enumerate(sectors):
+            in_sec = dists_norm[(angles >= a_lo) & (angles <= a_hi)]
+            if in_sec.size > 0:
+                r_peak = float(np.percentile(in_sec, 96))
+                ext = float(np.clip((r_peak - r_closed) / max(0.25, r_open - r_closed), 0.0, 1.0))
+                raw_curls[idx] = 1.0 - ext
+            else:
+                raw_curls[idx] = 0.85
+
+        if self._ema_flex is None:
+            self._ema_flex = raw_curls
+        else:
+            self._ema_flex = self.smoothing_alpha * raw_curls + (1.0 - self.smoothing_alpha) * self._ema_flex
+
+        # Reconstruct 21 3D landmarks anchored at detected wrist below palm center.
+        wrist_x = float(np.clip((cx - 0.1 * palm_r * math.sin(math.radians(roll_deg))) / w, 0.05, 0.95))
+        wrist_y = float(np.clip((cy + 1.35 * palm_r) / h, 0.10, 0.96))
+        img_scale = float(np.clip((palm_r * 1.48) / (0.09 * h), 0.8, 4.5))
+
+        # World landmarks stay in canonical user handedness; image overlay flips X for raw frame
+        # so mirrored display aligns with the real webcam hand.
+        img_hand = "Left" if self.handedness == "Right" else "Right"
+        img_pts, _ = synthetic_hand_from_flexions(
+            self._ema_flex,
+            pitch_deg=0.0,
+            roll_deg=roll_deg,
+            yaw_deg=0.0,
+            handedness=img_hand,
+            wrist_xy=(wrist_x, wrist_y),
+            scale=img_scale,
+        )
+        _, world_pts = synthetic_hand_from_flexions(
+            self._ema_flex,
+            pitch_deg=0.0,
+            roll_deg=roll_deg,
+            yaw_deg=0.0,
+            handedness=self.handedness,
+        )
+        landmarks = [Landmark(float(p[0]), float(p[1]), float(p[2]), 1.0) for p in img_pts]
+        world_landmarks = [Landmark(float(p[0]), float(p[1]), float(p[2]), 1.0) for p in world_pts]
+        conf = float(np.clip(0.55 + 0.35 * min(1.0, area / 18000.0), 0.55, 0.92))
+        return [
+            HandObservation(
+                landmarks=landmarks,
+                handedness=self.handedness,
+                confidence=conf,
+                world_landmarks=world_landmarks,
+            )
+        ]
+
+    def close(self) -> None:
+        self._last_contour = None
+        self._last_palm = None
 
 
 class MediaPipeHandDetector:
@@ -561,6 +810,28 @@ class HandTracker:
                 cv2.LINE_AA,
             )
 
+        # Draw OpenCV fallback ROI box and detected hand contour/palm circle if present.
+        if isinstance(self.detector, OpenCVHandDetector):
+            if self.detector.use_roi:
+                rx0, ry0, rx1, ry1 = self.detector.roi_box
+                px0 = int((1.0 - rx1 if mirror else rx0) * w)
+                px1 = int((1.0 - rx0 if mirror else rx1) * w)
+                py0 = int(ry0 * h)
+                py1 = int(ry1 * h)
+                cv2.rectangle(canvas, (px0, py0), (px1, py1), (80, 190, 120), 1, cv2.LINE_AA)
+                cv2.putText(canvas, "HAND ZONE (R: toggle)", (px0 + 6, py0 + 16),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (80, 220, 120), 1, cv2.LINE_AA)
+            if self.detector._last_contour is not None:
+                cnt = self.detector._last_contour.copy()
+                if mirror:
+                    cnt[:, 0, 0] = (w - 1) - cnt[:, 0, 0]
+                cv2.drawContours(canvas, [cnt], -1, (90, 180, 90), 1, cv2.LINE_AA)
+            if self.detector._last_palm is not None:
+                pcx, pcy, pr = self.detector._last_palm
+                if mirror:
+                    pcx = (w - 1) - pcx
+                cv2.circle(canvas, (pcx, pcy), max(4, int(pr)), (60, 210, 210), 1, cv2.LINE_AA)
+
         # Skeleton first, then finger-group colors, tips, and wrist 3D axes at landmark 0.
         if observation is not None:
             pts = [
@@ -576,9 +847,36 @@ class HandTracker:
                     group_of[i] = name
             for i, (x, y) in enumerate(pts):
                 color = FINGER_COLORS.get(group_of.get(i, ""), (230, 230, 230))
-                radius = 7 if i in FINGER_TIPS.values() else 4
+                is_tip = i in FINGER_TIPS.values()
+                radius = 7 if is_tip else 4
                 cv2.circle(canvas, (x, y), radius, color, -1, cv2.LINE_AA)
                 cv2.circle(canvas, (x, y), radius + 1, (20, 20, 20), 1, cv2.LINE_AA)
+
+            # Highlight fingertips with outer ring + short label (T, I, M, R, L).
+            tip_tags = ((4, "T", "thumb"), (8, "I", "index"), (12, "M", "middle"), (16, "R", "ring"), (20, "L", "little"))
+            for tip_idx, tag, fname in tip_tags:
+                if tip_idx < len(pts):
+                    tx, ty = pts[tip_idx]
+                    tcol = FINGER_COLORS[fname]
+                    cv2.circle(canvas, (tx, ty), 10, tcol, 1, cv2.LINE_AA)
+                    cv2.putText(canvas, tag, (tx + 9, ty - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(canvas, tag, (tx + 9, ty - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, tcol, 1, cv2.LINE_AA)
+
+            # Draw pointing reticle and ray when index finger is pointing.
+            if flexions is not None and len(flexions) == 5 and len(pts) >= 9:
+                idx_open = float(flexions[1]) < 0.35
+                others_closed = float(flexions[2]) > 0.45 and float(flexions[3]) > 0.45 and float(flexions[4]) > 0.45
+                if idx_open and others_closed:
+                    bx, by = pts[5]
+                    tx, ty = pts[8]
+                    vx, vy = tx - bx, ty - by
+                    norm = max(1.0, math.hypot(vx, vy))
+                    rx = int(tx + (vx / norm) * 42)
+                    ry = int(ty + (vy / norm) * 42)
+                    cv2.arrowedLine(canvas, (tx, ty), (rx, ry), (80, 240, 80), 2, cv2.LINE_AA, tipLength=0.3)
+                    cv2.circle(canvas, (tx, ty), 14, (80, 240, 80), 2, cv2.LINE_AA)
+                    cv2.putText(canvas, "POINTING", (tx + 14, ty + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(canvas, "POINTING", (tx + 14, ty + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 240, 80), 1, cv2.LINE_AA)
 
             # Draw local 3D wrist axes (X=red, Y=green, Z=blue) at landmark 0.
             if wrist_frame is not None and wrist_frame.valid and pts:

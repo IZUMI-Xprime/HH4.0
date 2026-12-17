@@ -117,11 +117,11 @@ Shared copy for simulator/dashboard/vision: `shared/finger_config.yaml`.
 
 | Finger | Servo | Open° | Closed° | Limits° | Warn A | Max A | Contact ΔA |
 |---|---|---|---|---|---|---|---|
-| Thumb | GPIO9 | 150 | 35 | 15–165 | 0.50 | 0.70 | 0.040 |
-| Index | GPIO15 | 160 | 25 | 10–170 | 0.50 | 0.70 | 0.035 |
-| Middle | GPIO16 | 160 | 20 | 10–170 | 0.50 | 0.70 | 0.035 |
-| Ring | GPIO0 | 155 | 30 | 15–170 | 0.45 | 0.65 | 0.035 |
-| Little | GPIO7 | 150 | 35 | 20–165 | 0.40 | 0.60 | 0.030 |
+| Thumb | GPIO9 | 150 | 35 | 0–180 | 0.50 | 0.70 | 0.040 |
+| Index | GPIO15 | 160 | 25 | 0–180 | 0.50 | 0.70 | 0.035 |
+| Middle | GPIO16 | 160 | 20 | 0–180 | 0.50 | 0.70 | 0.035 |
+| Ring | GPIO0 | 155 | 30 | 0–180 | 0.45 | 0.65 | 0.035 |
+| Little | GPIO7 | 150 | 35 | 0–180 | 0.40 | 0.60 | 0.030 |
 
 All mechanical values, pulse limits, current thresholds and ADC calibration
 are **placeholders** because the CAD image has no dimensions. Calibrate on the

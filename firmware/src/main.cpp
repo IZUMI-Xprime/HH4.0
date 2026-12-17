@@ -98,9 +98,8 @@ void serviceStatusLed(uint32_t now_ms) {
 }  // namespace
 
 void setup() {
-    Serial.begin(hw::kSerialBaud);
-    Serial.println();
-    Serial.println("[hand] booting modular robotic hand firmware");
+    // Configure USB CDC buffers and Serial before any output.
+    g_transport.begin(hw::kSerialBaud, HAND_WIFI_SSID, HAND_WIFI_PASS);
 
     pinMode(hw::kLedGpio, OUTPUT);
     digitalWrite(hw::kLedGpio, LOW);
@@ -118,22 +117,12 @@ void setup() {
     // Fingers start DISABLED and the hand starts in SAFE mode. No PWM pulse is
     // generated until an operator selects a mode and enables the fingers.
     const bool all_ok = g_hand.begin(outputs, finger_config::kConfigs);
+    (void)all_ok;
 
-    g_transport.begin(hw::kSerialBaud, HAND_WIFI_SSID, HAND_WIFI_PASS);
     g_comm.begin(millis());
 
     beginWatchdog();
     g_last_control_us = micros();
-
-    Serial.print("[hand] firmware=");
-    Serial.print(HAND_FIRMWARE_VERSION);
-    Serial.print(" board=");
-    Serial.print(hw::kBoard);
-    Serial.print(" fingers=");
-    Serial.print(g_hand.availableCount());
-    Serial.print("/5 config_ok=");
-    Serial.println(all_ok ? "yes" : "NO");
-    Serial.println("[hand] mode=SAFE; send SET_MODE then ENABLE before motion");
 }
 
 void loop() {

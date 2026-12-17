@@ -148,9 +148,10 @@ def test_jog_clamping_and_per_finger_limits():
     assert r["ok"] and r["value"] == pytest.approx(f.min_angle)
     r = sim.handle_command({"command": "JOG", "finger": 2, "delta": 180.5}, 0)
     assert not r["ok"] and r["code"] == "OUT_OF_RANGE"
-    # Each finger keeps its own limits.
-    assert sim.fingers[0].min_angle != sim.fingers[1].min_angle
-    assert sim.fingers[4].max_angle != sim.fingers[1].max_angle
+    # All fingers default to full 0-180 deg limits while keeping independent open/closed angles.
+    assert all((fi.min_angle, fi.max_angle) == (0.0, 180.0) for fi in sim.fingers)
+    assert sim.fingers[0].open_angle != sim.fingers[1].open_angle
+    assert sim.fingers[4].closed_angle != sim.fingers[2].closed_angle
     # Disabled finger rejects motion; other fingers still work.
     assert sim.handle_command({"command": "DISABLE", "finger": 2}, 0)["ok"]
     r = sim.handle_command({"command": "SET_POSITION", "finger": 2, "position": 90.0}, 0)
@@ -378,7 +379,8 @@ def test_invalid_commands_and_calibration_gating_direct():
     assert not r["ok"] and r["code"] == "LIMIT_VIOLATION"
     assert sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 10, "max": 170}, 0)["ok"]
     assert (sim.fingers[0].min_angle, sim.fingers[0].max_angle) == (10.0, 170.0)
-    # Other fingers remain uncalibrated.
+    # Other fingers keep their own 0-180 limits and remain uncalibrated.
+    assert (sim.fingers[1].min_angle, sim.fingers[1].max_angle) == (0.0, 180.0)
     assert sim.fingers[1].calibrated is False
     # Baseline capture refused while moving, accepted when still.
     assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 100.0}, 0)["ok"]

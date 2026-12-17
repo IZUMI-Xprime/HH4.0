@@ -11,6 +11,7 @@ venv/
 firmware/src/secrets.h
 
 # Host C++ firmware test binaries
+tests/firmware/.build/
 tests/firmware/*.dll
 tests/firmware/*.exe
 tests/firmware/*.pyd

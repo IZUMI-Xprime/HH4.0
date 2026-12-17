@@ -46,9 +46,13 @@ Options: `--host` (default `127.0.0.1`; use `0.0.0.0` for LAN), `--port`,
   `SET_POSITIONS`.
 - **Calibration panel**: jog each finger, capture open/closed, set limits,
   capture current baseline, optional force calibration.
+- **Mode-exclusive Camera View**: Visible and active only in `CAMERA` mode
+  (completely hidden in all other modes); expands to fill the lower workbench
+  with the live CV feed, wrist 3D RPY, and 5 fingertip states while constraining
+  manual controls on the five finger cards.
 - **Session activity feed** and JSONL session logs in
   `dashboard/backend/data/logs/`.
-- **Simulation watermark** when telemetry has `simulated: true`.
+- **Simulation watermark** (`SIMULATED: TRUE`) when telemetry has `simulated: true`.
 
 ## Backend structure
 
@@ -68,8 +72,9 @@ Options: `--host` (default `127.0.0.1`; use `0.0.0.0` for LAN), `--port`,
 - `POST /api/command` — one protocol command
 - `GET/POST /api/poses`, `DELETE /api/poses/{name}`
 - `GET /api/twin/mapping`
+- `GET /api/vision/status`, `GET /api/vision/frame`, `GET /api/vision/stream` — mode-gated CV preview status, latest JPEG, and MJPEG stream (standby / `204` outside `CAMERA` mode)
 - `WS /ws/dashboard` — browser control channel
-- `WS /ws/vision` — camera channel (forced `source=camera`, restricted commands)
+- `WS /ws/vision` — camera channel (forced `source=camera`, restricted commands, preview `vision_frame` relay)
 - `WS /ws/twin` — read-only telemetry feed
 
 See `shared/protocol.md` for the full command and telemetry specification.

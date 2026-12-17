@@ -70,10 +70,10 @@
 ## Vision
 
 **`OSError: [WinError 4551]` / MediaPipe native DLL blocked**
-- Windows Application Control blocked the native MediaPipe library on the
-  development machine. Real camera tracking could not run there. Run on an
-  unrestricted machine or allow the library, or use `--source synthetic` to
-  test the vision pipeline without a camera.
+- If Windows Application Control blocks MediaPipe, `vision/main.py`
+  automatically falls back to `OpenCVHandDetector` (skin/contour 21-landmark
+  approximation) when `tracking.opencv_fallback: true` in `vision/config.yaml`,
+  or use `--source synthetic` without a camera.
 
 **No hand detected**
 - Check lighting, camera index, `tracking.min_confidence`, and the handedness
@@ -90,10 +90,17 @@
   vision channel only accepts `SET_POSITIONS`, `STOP`, `EMERGENCY_STOP`,
   `PING`, and forces `source=camera`.
 
+**Camera stays OFF / Camera View hidden**
+- By design (`camera.only_in_camera_mode: true`), the webcam and dashboard
+  **Camera View** are active **only** in `CAMERA` mode. Select **Camera** in the
+  dashboard to open the webcam and show Camera View; pass `--always-on` to
+  `vision/main.py` if standalone capture is desired.
+
 **Camera link lost**
 - The firmware watchdog marks `camera_link_lost` after 750 ms without a camera
-  command. It applies `hold` or `stop` per `SET_SAFE_BEHAVIOR`. A new camera
-  command restores the link.
+  command while in `CAMERA` mode. It applies `hold` or `stop` per
+  `SET_SAFE_BEHAVIOR`; switching modes clears the flag, and a new camera command
+  restores the link.
 
 ## Digital twin
 

@@ -35,6 +35,7 @@ from hand_tracker import (
     Landmark,
     MediaPipeHandDetector,
     OpenCVFrameSource,
+    OpenCVHandDetector,
     SyntheticHandDetector,
     score_camera_device,
     select_pc_camera,
@@ -629,6 +630,7 @@ def test_overlay_draws_wrist_axes_and_simulated_banner():
 
 def test_pc_camera_selection_prefers_builtin_over_external(monkeypatch):
     assert score_camera_device("Integrated Camera", "USB\\VID_13D3&PID_56A2") > 0
+    assert score_camera_device("USB2.0 HD UVC WebCam", "USB\\VID_322E&PID_202C") >= 0
     assert score_camera_device("Logitech BRIO", "USB\\VID_046D&PID_085E") < 0
     assert score_camera_device("OBS Virtual Camera", "ROOT\\OBS") < 0
 
@@ -648,4 +650,155 @@ def test_pc_camera_selection_prefers_builtin_over_external(monkeypatch):
     idx, name = select_pc_camera(prefer_builtin=True, exclude_external=True)
     assert idx == 1
     assert "Integrated" in name
+
+
+def _draw_skin_hand(open_fingers: bool) -> np.ndarray:
+    import cv2
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    skin_bgr = (120, 160, 215)  # valid skin tone in both YCrCb and HSV
+    cx, cy = 220, 310
+    cv2.circle(frame, (cx, cy), 44, skin_bgr, -1)
+    cv2.rectangle(frame, (cx - 28, cy + 20), (cx + 28, cy + 120), skin_bgr, -1)
+    if open_fingers:
+        tips = [(cx + 85, cy - 35), (cx + 42, cy - 115), (cx + 0, cy - 125), (cx - 38, cy - 112), (cx - 72, cy - 82)]
+        for tx, ty in tips:
+            cv2.line(frame, (cx, cy - 10), (tx, ty), skin_bgr, 16)
+    return frame
+
+
+def test_opencv_fallback_detector_tracks_open_vs_closed_hand():
+    det = OpenCVHandDetector(handedness="Right", min_area=1500, use_roi=True, smoothing_alpha=1.0)
+    open_img = _draw_skin_hand(open_fingers=True)
+    closed_img = _draw_skin_hand(open_fingers=False)
+
+    obs_open = det.detect(open_img, 0)
+    assert len(obs_open) == 1
+    assert len(obs_open[0].landmarks) == 21
+    assert obs_open[0].world_landmarks is not None and len(obs_open[0].world_landmarks) == 21
+    flex_open = finger_flexions(obs_open[0].geometry_landmarks, handedness=obs_open[0].handedness)
+
+    obs_closed = det.detect(closed_img, 33)
+    assert len(obs_closed) == 1
+    flex_closed = finger_flexions(obs_closed[0].geometry_landmarks, handedness=obs_closed[0].handedness)
+
+    assert np.all(flex_closed > flex_open)
+    assert det.toggle_roi() is False
+    det.capture_background(np.zeros((480, 640, 3), dtype=np.uint8))
+    assert det.has_background is True
+    det.clear_background()
+    assert det.has_background is False
+    det.close()
+
+
+def test_vision_app_opens_camera_only_in_camera_mode(monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("vision_app_module", REPO_ROOT / "vision" / "main.py")
+    assert spec is not None and spec.loader is not None
+    vision_main = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vision_main)
+
+    class FakeLink:
+        heartbeat_s = 0.3
+
+        def __init__(self):
+            self.connected = True
+            self.mode = "SAFE"
+            self.heartbeats = 0
+            self.stops = 0
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+        def telemetry(self):
+            return {"mode": self.mode} if self.connected and self.mode else {}
+
+        def send_heartbeat(self):
+            self.heartbeats += 1
+
+        def pop_new_error(self):
+            return None
+
+        def send_positions(self, positions, confidence=1.0):
+            return None
+
+        def send_stop(self, reason=""):
+            self.stops += 1
+
+        def send_preview_frame(self, jpeg_bytes, meta=None):
+            return None
+
+    class FakeSource:
+        def __init__(self):
+            self.open_count = 0
+            self.close_count = 0
+            self.read_count = 0
+
+        def open(self):
+            self.open_count += 1
+            return True
+
+        def read(self):
+            self.read_count += 1
+            return np.zeros((240, 320, 3), dtype=np.uint8)
+
+        def close(self):
+            self.close_count += 1
+
+        def describe(self):
+            return "fake-cam:0"
+
+    fake_link = FakeLink()
+    fake_source = FakeSource()
+    monkeypatch.setattr(vision_main, "ensure_model", lambda path, url: path)
+    monkeypatch.setattr(
+        vision_main,
+        "MediaPipeHandDetector",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("no mediapipe in unit test")),
+    )
+    monkeypatch.setattr(vision_main, "make_link", lambda cfg, simulated=False: fake_link)
+    monkeypatch.setattr(vision_main.time, "sleep", lambda s: None)
+
+    app = vision_main.VisionApp(
+        vision_main.parse_args(["--source", "0", "--no-display", "--start-tracking"])
+    )
+    app.source = fake_source
+    assert app.setup() is True
+    assert fake_source.open_count == 0
+    assert app._source_open is False
+
+    # SAFE / MANUAL / GESTURE modes keep camera closed.
+    for non_cam in ("SAFE", "MANUAL", "GESTURE"):
+        fake_link.mode = non_cam
+        assert app.step() is True
+        assert fake_source.open_count == 0
+        assert fake_source.read_count == 0
+
+    # Entering CAMERA opens source and reads frames.
+    fake_link.mode = "CAMERA"
+    assert app.step() is True
+    assert fake_source.open_count == 1
+    assert fake_source.read_count == 1
+    assert app._source_open is True
+
+    # Leaving CAMERA closes camera immediately.
+    fake_link.mode = "MANUAL"
+    assert app.step() is True
+    assert fake_source.close_count == 1
+    assert app._source_open is False
+
+    # Re-entering CAMERA re-opens source.
+    fake_link.mode = "CAMERA"
+    assert app.step() is True
+    assert fake_source.open_count == 2
+    assert fake_source.read_count == 2
+
+    app.shutdown()
+    assert fake_source.close_count == 2
+
+
 

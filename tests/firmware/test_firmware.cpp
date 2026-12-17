@@ -195,6 +195,8 @@ void test_hardware_config_and_finger_instances() {
         CHECK(c.name != nullptr && std::strlen(c.name) > 0);
         CHECK_NEAR(c.shunt_ohms, hw::kShuntBankOhms, 1e-6);
         CHECK(c.min_angle_deg < c.max_angle_deg);
+        CHECK_NEAR(c.min_angle_deg, 0.0f, 1e-6);
+        CHECK_NEAR(c.max_angle_deg, 180.0f, 1e-6);
         CHECK(c.open_angle_deg >= c.min_angle_deg && c.open_angle_deg <= c.max_angle_deg);
         CHECK(c.closed_angle_deg >= c.min_angle_deg && c.closed_angle_deg <= c.max_angle_deg);
         CHECK(c.max_current_a < 0.88f);  // conservative vs shunt resistor power limit
@@ -395,7 +397,7 @@ void test_servo_calibration_and_pwm() {
     CHECK_NEAR(rig.hand.config(0)->open_angle_deg, 140.0f, 1e-3);
     CHECK_NEAR(rig.hand.config(0)->closed_angle_deg, 40.0f, 1e-3);
     // Restore original calibration limits so later tests are unaffected.
-    CHECK(rig.hand.calibrateLimits(1, 15.0f, 165.0f, CommandSource::MANUAL).ok());
+    CHECK(rig.hand.calibrateLimits(1, 0.0f, 180.0f, CommandSource::MANUAL).ok());
     // Current baseline calibration in CALIBRATION mode.
     CHECK(rig.hand.calibrateCurrentBaseline(1, CommandSource::MANUAL).ok());
     CHECK(rig.hand.finger(0).getStatus().baseline_calibrated);
