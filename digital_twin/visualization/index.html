@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Robotic hand · Digital twin</title>
+  <link rel="stylesheet" href="styles.css?v=2">
+</head>
+<body>
+  <canvas id="twin-canvas" aria-label="Placeholder 3D model of the five-finger hand"></canvas>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">Digital twin</div>
+      <div class="brand-sub">Read-only placeholder model</div>
+    </div>
+    <div class="chips" aria-live="polite">
+      <span class="chip" id="conn-chip" data-state="connecting">Connecting</span>
+      <span class="chip chip-muted" id="source-chip">Source —</span>
+      <span class="chip chip-muted" id="mode-chip">Mode —</span>
+      <span class="chip chip-danger hidden" id="estop-chip">E-stop</span>
+    </div>
+  </header>
+
+  <div id="estop-banner" class="estop-banner hidden" role="alert">
+    <strong>Emergency stop latched</strong>
+    <span id="estop-reason"></span>
+    <span class="estop-hint">The twin holds the last commanded state. Clear the stop in the dashboard.</span>
+  </div>
+
+  <aside class="panel joints-panel" aria-label="Joint state">
+    <div class="panel-head">
+      <h2>Joints</h2>
+      <span class="panel-meta" id="joint-count">—</span>
+    </div>
+    <p class="panel-note">Servo angle to URDF joint angle. Values are the controller's commanded state (open-loop), not measured feedback.</p>
+    <div id="joint-list" class="joint-list"></div>
+  </aside>
+
+  <aside class="panel info-panel" aria-label="Model information">
+    <div class="placeholder-card">
+      <div class="placeholder-title">Placeholder model</div>
+      <p>This view draws a temporary model with simple boxes. It is <strong>not</strong> the mechanical CAD model.</p>
+      <p>For the real robot, replace <code>robot_description/urdf/modular_hand.urdf</code>, update <code>joint_mapping.yaml</code>, and use the ROS 2 bridge with RViz2.</p>
+    </div>
+
+    <div class="legend-block">
+      <h3>Colors</h3>
+      <div class="legend-row"><span class="swatch swatch-normal"></span> Normal command</div>
+      <div class="legend-row"><span class="swatch swatch-contact"></span> Contact detected</div>
+      <div class="legend-row"><span class="swatch swatch-fault"></span> Fault latched</div>
+      <div class="legend-row"><span class="swatch swatch-off"></span> Disabled or unavailable</div>
+    </div>
+
+    <div class="meta-block">
+      <div class="meta-row"><span>Joint map</span><span id="mapping-source">joint_mapping.yaml</span></div>
+      <div class="meta-row"><span>URDF</span><span id="urdf-source">modular_hand.urdf</span></div>
+      <div class="meta-row"><span>Telemetry feed</span><span>/ws/twin</span></div>
+      <div class="meta-row"><span>Last update</span><span id="last-update">—</span></div>
+    </div>
+
+    <div class="controls-hint">Drag to rotate. Scroll to zoom. Double-click to reset the view.</div>
+  </aside>
+
+  <div id="fatal" class="fatal hidden" role="alert"></div>
+
+  <script src="three.min.js"></script>
+  <script src="twin.js?v=2"></script>
+</body>
+</html>

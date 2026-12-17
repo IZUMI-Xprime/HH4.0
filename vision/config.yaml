@@ -1,0 +1,78 @@
+# Computer-vision hand tracking configuration.
+# Paths are relative to this file unless they are URLs or absolute paths.
+# Mapping summary is human -> robot finger 1..5; robot order is Servo_1..Servo_5.
+
+camera:
+  # "pc" = auto-select the PC's built-in webcam (avoiding external USB/virtual
+  # cameras), or pass an integer index (0, 1, ...), video path, or MJPEG URL.
+  source: pc
+  prefer_builtin: true
+  exclude_external: true
+  backend: auto             # auto | dshow | msmf | v4l2 | any
+  width: 640
+  height: 480
+  mirror_preview: true
+
+tracking:
+  model_path: models/hand_landmarker.task
+  model_url: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+  max_hands: 2
+  min_hand_detection_confidence: 0.55
+  min_hand_presence_confidence: 0.55
+  min_tracking_confidence: 0.50
+  # any | Left | Right  (handedness label reported by MediaPipe)
+  handedness: any
+  min_confidence: 0.50
+  # -- 3D geometry & wrist/palm orientation checks ---------------------------
+  use_world_landmarks: true # prefer 3D metric hand_world_landmarks when available
+  thumb_opposition_weight: 0.30  # blend of palm-plane thumb-tip (4->5/17) opposition
+  max_wrist_tilt_deg: 65.0  # hold safe command if pitch/yaw exceeds this angle
+  min_palm_facing: 0.35     # min |palm_normal.z| before treating hand as edge-on
+  min_palm_scale: 0.025     # min |landmark 9 - landmark 0| before treating as invalid
+  min_landmark_visibility: 0.40  # min visibility on wrist/knuckles (0,5,9,13,17)
+  # -- Command shaping -------------------------------------------------------
+  sensitivity: 1.0          # 1.0 = calibrated full range; 0.5 = half range around mid
+  deadband: 0.02            # normalized units; changes smaller than this are ignored
+  smoothing_alpha: 0.35     # EMA weight of the newest valid sample (0..1)
+  max_rate_deg_s: 170.0     # servo command slew limit
+  command_rate_hz: 30       # maximum vision -> controller update rate
+  loss_timeout_s: 0.15      # no hand for this long => safe behavior
+  recovery_frames: 5        # valid frames required before tracking resumes
+  safe_behavior: hold       # hold = keep last command; stop = send STOP once
+  show_preview: true
+  # -- OpenCV preview window -------------------------------------------------
+  window_name: "Robotic Hand - Vision Control"
+
+mapping:
+  # Human finger names in the same order as the flexion vector (thumb..little).
+  human_fingers: [thumb, index, middle, ring, little]
+  # Human thumb -> Servo_1, index -> Servo_2, middle -> Servo_3, ring -> Servo_4,
+  # little -> Servo_5 by default. Change this list to remap.
+  human_to_servo: [1, 2, 3, 4, 5]
+  # Invert list follows robot finger order (Servo_1..Servo_5), not human order.
+  invert: [false, false, false, false, false]
+  robot_config: ../shared/finger_config.yaml
+
+calibration:
+  file: calibration.json
+  samples: 20               # frames averaged/medianed for each open/closed capture
+  min_span: 0.15            # minimum raw open->closed flexion difference
+  # Fallback parameters used until a visual two-point calibration is saved.
+  # Raw flexion is roughly 0 (straight) .. 1 (folded). [TODO] Recalibrate with
+  # the actual camera, hand size and mounting position.
+  default_open:   [0.18, 0.10, 0.10, 0.10, 0.12]
+  default_closed: [0.62, 0.72, 0.72, 0.72, 0.66]
+
+transport:
+  # backend = send SET_POSITIONS to the dashboard backend (recommended: the
+  #           backend owns the serial/TCP connection to the firmware).
+  # serial  = connect directly to the controller USB serial port.
+  # tcp     = connect directly to the controller Wi-Fi TCP server.
+  mode: backend
+  backend_url: "ws://127.0.0.1:8000/ws/vision"
+  serial_port: "COM5"
+  baud: 115200
+  tcp_host: "192.168.4.50"
+  tcp_port: 8765
+  heartbeat_s: 1.0
+  reconnect_s: 2.0

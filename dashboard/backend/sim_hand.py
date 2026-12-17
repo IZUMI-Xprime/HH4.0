@@ -1,0 +1,1024 @@
+"""Software simulator of the five-finger hand controller.
+
+The simulator implements the same newline-JSON command protocol as the
+firmware so the dashboard and vision app can be developed without hardware.
+Every telemetry frame it produces has ``"simulated": true``. The motion,
+current, contact and safety models are deliberately simple approximations;
+they are NOT evidence that the real hardware behaves this way.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
+
+import yaml
+
+FIRMWARE_VERSION = "1.0.0-sim"
+FINGER_NAMES = ["Thumb", "Index", "Middle", "Ring", "Little"]
+BUILTIN_GESTURES = {
+    "open_hand": {"fractions": [0.0, 0.0, 0.0, 0.0, 0.0], "duration_ms": 700},
+    "closed_fist": {"fractions": [1.0, 1.0, 1.0, 1.0, 1.0], "duration_ms": 700},
+    "pointing": {"fractions": [1.0, 0.0, 1.0, 1.0, 1.0], "duration_ms": 700},
+    "peace": {"fractions": [1.0, 0.0, 0.0, 1.0, 1.0], "duration_ms": 700},
+    "thumbs_up": {"fractions": [0.0, 1.0, 1.0, 1.0, 1.0], "duration_ms": 700},
+    "pinch": {"fractions": [0.85, 0.85, 0.10, 0.10, 0.10], "duration_ms": 700},
+}
+MODES = {"MANUAL", "CAMERA", "GESTURE", "DIGITAL_TWIN", "CALIBRATION", "SAFE"}
+SOURCES = {"manual", "camera", "gesture", "twin", "calibration", "system"}
+GRIP_SPEED = {"gentle": 0.50, "normal": 0.80, "firm": 1.00}
+GRIP_CURRENT = {"gentle": 0.60, "normal": 0.80, "firm": 0.95}
+PROFILES = {"linear", "trapezoid", "scurve"}
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,23}$")
+SHUNT_OHMS = 0.5658312356353288
+ADC_FULL_SCALE = 1.9
+CAMERA_TIMEOUT_MS = 750
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+class SimFinger:
+    def __init__(self, cfg: Dict[str, Any]) -> None:
+        self.cfg = copy.deepcopy(cfg)
+        self.id = int(self.cfg["id"])
+        self.name = str(self.cfg["name"])
+        self.min_angle = float(self.cfg["min_angle"])
+        self.max_angle = float(self.cfg["max_angle"])
+        self.open_angle = float(self.cfg["open_angle"])
+        self.closed_angle = float(self.cfg["closed_angle"])
+        self.max_speed = float(self.cfg["max_speed"])
+        self.max_accel = float(self.cfg["max_accel"])
+        self.max_jerk = float(self.cfg["max_jerk"])
+        self.speed_base = float(self.cfg["default_speed"])
+        self.accel_base = float(self.cfg["default_accel"])
+        self.jerk_base = float(self.cfg["default_jerk"])
+        self.profile = str(self.cfg.get("default_profile", "trapezoid")).lower()
+        if self.profile not in PROFILES:
+            self.profile = "trapezoid"
+        self.warn_current = float(self.cfg["warn_current_a"])
+        self.max_current = float(self.cfg["max_current_a"])
+        self.contact_delta = float(self.cfg["contact_delta_a"])
+        self.idle_baseline = float(self.cfg.get("idle_baseline_a", 0.06))
+        self.contact_hold_ms = 60.0
+        self.overload_ms = 120.0
+        self.grip_profile = "normal"
+
+        self.position = self.open_angle
+        self.target = self.open_angle
+        self.velocity = 0.0
+        self.acceleration = 0.0
+        self.enabled = False
+        self.relaxed = True
+        self.fault = False
+        self.calibrated = False
+        self.open_calibrated = False
+        self.closed_calibrated = False
+        self.baseline_calibrated = False
+
+        self.current = 0.0
+        self.peak_current = 0.0
+        self.raw_adc = 0
+        self.filtered_adc = 0.0
+        self.shunt_voltage = 0.0
+        self.baseline = self.idle_baseline
+        self.idle_current = self.idle_baseline
+        self.movement_current = self.idle_baseline
+        self.deviation = 0.0
+        self.load_level = 0.0
+        self.contact = False
+        self.contact_timer_ms = 0.0
+        self.release_timer_ms = 0.0
+        self.warning = False
+        self.warn_timer_ms = 0.0
+        self.overload_timer_ms = 0.0
+        self.force_calibrated = False
+        self.force_n_per_a = 0.0
+        self.force_offset_n = 0.0
+        self.injected_current: Optional[float] = None
+        self._sim_noise_phase = self.id * 1.7
+        self._previous_contact = False
+        self._previous_warning = False
+        self._previous_fault = False
+
+    # -- effective limits -------------------------------------------------
+    @property
+    def speed_limit(self) -> float:
+        return self.speed_base * GRIP_SPEED[self.grip_profile]
+
+    @property
+    def accel_limit(self) -> float:
+        return self.accel_base * GRIP_SPEED[self.grip_profile]
+
+    @property
+    def jerk_limit(self) -> float:
+        return self.jerk_base * GRIP_SPEED[self.grip_profile]
+
+    @property
+    def effective_warn(self) -> float:
+        return self.warn_current * GRIP_CURRENT[self.grip_profile]
+
+    @property
+    def effective_max(self) -> float:
+        return self.max_current * GRIP_CURRENT[self.grip_profile]
+
+    @property
+    def moving(self) -> bool:
+        return abs(self.target - self.position) > 1e-4 or abs(self.velocity) > 1e-4
+
+    @property
+    def controllable(self) -> bool:
+        return self.enabled and not self.fault and not self.relaxed
+
+    def fraction(self, angle: float) -> float:
+        span = self.closed_angle - self.open_angle
+        if abs(span) < 1e-6:
+            return 0.0
+        return _clamp((angle - self.open_angle) / span, 0.0, 1.0)
+
+    def angle_for_fraction(self, frac: float) -> float:
+        angle = self.open_angle + _clamp(frac, 0.0, 1.0) * (self.closed_angle - self.open_angle)
+        return _clamp(angle, self.min_angle, self.max_angle)
+
+    def stop(self) -> None:
+        self.target = self.position
+        self.velocity = 0.0
+        self.acceleration = 0.0
+
+    def set_target(self, angle: float) -> None:
+        self.target = _clamp(float(angle), self.min_angle, self.max_angle)
+
+    def update_motion(self, dt: float) -> None:
+        if not self.enabled or self.fault or self.relaxed:
+            return
+        error = self.target - self.position
+        if abs(error) < 1e-5 and abs(self.velocity) < 1e-4:
+            self.position = self.target
+            self.velocity = 0.0
+            self.acceleration = 0.0
+            return
+        speed = self.speed_limit
+        accel = self.accel_limit
+        jerk = self.jerk_limit
+        sign = 1.0 if error > 0 else -1.0 if error < 0 else 0.0
+
+        if self.profile == "linear":
+            self.acceleration = 0.0
+            self.velocity = sign * speed if sign != 0 else 0.0
+            step = self.velocity * dt
+            if abs(step) >= abs(error):
+                self.position = self.target
+                self.velocity = 0.0
+            else:
+                self.position += step
+        elif self.profile == "trapezoid":
+            braking = math.sqrt(2.0 * accel * abs(error))
+            desired = sign * min(speed, braking)
+            dv = _clamp(desired - self.velocity, -accel * dt, accel * dt)
+            self.velocity += dv
+            self.acceleration = 0.0
+            step = self.velocity * dt
+            if sign * step >= abs(error):
+                self.position = self.target
+                self.velocity = 0.0
+            else:
+                self.position += step
+        else:  # scurve
+            b = accel / (2.0 * jerk)
+            bound = accel * (math.sqrt(b * b + 2.0 * abs(error) / accel) - b)
+            cruise = min(speed, bound)
+            desired_velocity = sign * cruise
+            desired_accel = _clamp((desired_velocity - self.velocity) / max(dt, 1e-4), -accel, accel)
+            self.acceleration += _clamp(desired_accel - self.acceleration, -jerk * dt, jerk * dt)
+            next_velocity = self.velocity + self.acceleration * dt
+            if sign > 0 and next_velocity > cruise:
+                next_velocity, self.acceleration = cruise, 0.0
+            elif sign < 0 and next_velocity < -cruise:
+                next_velocity, self.acceleration = -cruise, 0.0
+            elif sign == 0:
+                next_velocity, self.acceleration = 0.0, 0.0
+            self.velocity = next_velocity
+            step = self.velocity * dt
+            if sign * step >= abs(error):
+                self.position = self.target
+                self.velocity = 0.0
+                self.acceleration = 0.0
+            else:
+                self.position += step
+        self.position = _clamp(self.position, self.min_angle, self.max_angle)
+
+    def update_current(self, dt_s: float, now_ms: int) -> List[Tuple[str, str]]:
+        """Update simulated current/contact/protection. Returns event tuples."""
+        events: List[Tuple[str, str]] = []
+        dt_ms = dt_s * 1000.0
+        target_frac = self.fraction(self.target)
+        pos_frac = self.fraction(self.position)
+
+        # Simulation model: closing past ~80% of travel meets a soft object.
+        # The resulting load raises current by ~1.6x the contact threshold,
+        # which demonstrates load estimation without ever faking Newtons.
+        in_object = target_frac >= 0.80 and pos_frac >= 0.78
+        speed_ratio = min(1.0, abs(self.velocity) / max(1.0, self.speed_limit))
+        current = self.baseline + 0.010 + 0.045 * speed_ratio
+        if in_object:
+            current += self.contact_delta * 1.6 + 0.015 * max(0.0, target_frac - 0.8) / 0.2
+        if self.relaxed:
+            current = 0.0
+        else:
+            current += 0.005
+        if self.injected_current is not None:
+            current = float(self.injected_current)
+        # Small deterministic ripple so the dashboard graph moves like real ADC data.
+        current += 0.0015 * math.sin(now_ms * 0.013 + self._sim_noise_phase)
+        current = max(0.0, current)
+        if self.relaxed:
+            current = 0.0 if self.injected_current is None else float(self.injected_current)
+
+        self.current = current
+        self.peak_current = max(self.peak_current, current)
+        self.raw_adc = int(round(_clamp(current * SHUNT_OHMS / ADC_FULL_SCALE, 0.0, 1.0) * 4095.0))
+        self.shunt_voltage = self.raw_adc / 4095.0 * ADC_FULL_SCALE
+        self.filtered_adc = float(self.raw_adc)
+        # Use the quantized reading for deviation so it resembles hardware.
+        measured = self.shunt_voltage / SHUNT_OHMS
+        self.deviation = measured - self.baseline
+
+        # Contact detection with hold time and hysteresis.
+        release_threshold = self.contact_delta * 0.65
+        if not self.contact:
+            if self.deviation > self.contact_delta:
+                self.contact_timer_ms += dt_ms
+                if self.contact_timer_ms >= self.contact_hold_ms:
+                    self.contact = True
+                    self.contact_timer_ms = 0.0
+            else:
+                self.contact_timer_ms = 0.0
+        else:
+            if self.deviation < release_threshold:
+                self.release_timer_ms += dt_ms
+                if self.release_timer_ms >= self.contact_hold_ms:
+                    self.contact = False
+                    self.release_timer_ms = 0.0
+            else:
+                self.release_timer_ms = 0.0
+
+        # Warning / severe overcurrent.
+        if not self.warning:
+            if measured > self.effective_warn:
+                self.warn_timer_ms += dt_ms
+                if self.warn_timer_ms >= self.overload_ms * 0.5:
+                    self.warning = True
+                    self.warn_timer_ms = 0.0
+            else:
+                self.warn_timer_ms = 0.0
+        elif measured < self.effective_warn * 0.92:
+            self.warning = False
+
+        if not self.fault:
+            if measured > self.effective_max:
+                self.overload_timer_ms += dt_ms
+                if self.overload_timer_ms >= self.overload_ms:
+                    self.fault = True
+                    self.enabled = False
+                    self.stop()
+                    self.overload_timer_ms = 0.0
+            else:
+                self.overload_timer_ms = 0.0
+
+        # Baselines: adapt at idle only; never learn a held object as baseline.
+        if not self.moving and not self.contact and not self.fault:
+            self.idle_current = 0.02 * measured + 0.98 * self.idle_current
+            if abs(measured - self.baseline) < self.contact_delta * 0.25:
+                self.baseline = 0.002 * measured + 0.998 * self.baseline
+        elif self.moving and not self.contact and not self.fault:
+            self.movement_current = 0.05 * measured + 0.95 * self.movement_current
+
+        span = self.effective_max - self.baseline
+        self.load_level = _clamp((measured - self.baseline) / span, 0.0, 1.0) if span > 1e-4 else 0.0
+        self.deviation = measured - self.baseline
+
+        if self.contact != self._previous_contact:
+            events.append(("contact_on" if self.contact else "contact_off",
+                           "contact detected" if self.contact else "contact released"))
+        if self.warning != self._previous_warning:
+            # Only emit on rising warning; clearing is visible in telemetry.
+            if self.warning:
+                events.append(("finger_warning", "overcurrent warning"))
+        if self.fault and not self._previous_fault:
+            events.append(("finger_fault", "overcurrent fault"))
+        self._previous_contact = self.contact
+        self._previous_warning = self.warning
+        self._previous_fault = self.fault
+        return events
+
+
+class SimulatedHand:
+    """Protocol-compatible simulated controller."""
+
+    def __init__(self, robot_config_path: str | Path) -> None:
+        data = yaml.safe_load(Path(robot_config_path).read_text(encoding="utf-8"))
+        self.robot_config = data
+        self.fingers: List[SimFinger] = [SimFinger(item) for item in sorted(data["fingers"], key=lambda f: f["id"])]
+        self.mode = "SAFE"
+        self.estop = False
+        self.estop_reason = ""
+        self.safe_behavior = "hold"
+        self.camera_link_lost = False
+        self.last_camera_command_ms: Optional[int] = None
+        self._gesture_playing = False
+        self._active_gesture: Optional[str] = None
+        self._active_keyframes: List[Dict[str, Any]] = []
+        self._gesture_keyframe = 0
+        self._gesture_start_ms = 0
+        self._gesture_generation = 0
+        self.custom_gestures: Dict[str, Dict[str, Any]] = {}
+        self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
+        self._inputs = [False] * 5
+        self._last_telemetry_ms = 0
+
+    # -- helpers ----------------------------------------------------------
+    def _finger_index(self, value: Any) -> Tuple[Optional[int], Optional[str]]:
+        if not _is_int(value) or value < 1 or value > 5:
+            return None, "finger must be an integer 1..5"
+        return int(value) - 1, None
+
+    def _allows(self, mode: str, source: str, cls: str) -> bool:
+        if cls == "maintenance":
+            return source in ("manual", "system")
+        if cls == "enable":
+            return source in ("manual", "system") and mode != "SAFE"
+        if cls == "calibration":
+            return mode == "CALIBRATION" and source in ("calibration", "manual", "system")
+        if cls == "playback":
+            return mode == "GESTURE" and source in ("gesture", "manual", "system")
+        if cls == "motion":
+            if source == "system":
+                return mode not in ("SAFE", "DIGITAL_TWIN")
+            if mode == "MANUAL":
+                return source == "manual"
+            if mode == "CAMERA":
+                return source == "camera"
+            if mode == "GESTURE":
+                return source == "gesture"
+            if mode == "CALIBRATION":
+                return source in ("calibration", "manual")
+            return False
+        return False
+
+    def _event(self, name: str, finger: int, now_ms: int, message: str) -> None:
+        self.events.append({"type": "event", "event": name, "finger": finger,
+                            "timestamp_ms": int(now_ms), "message": message})
+
+    def drain_events(self) -> List[Dict[str, Any]]:
+        out = list(self.events)
+        self.events.clear()
+        return out
+
+    def _response_base(self, msg: Dict[str, Any], command: str) -> Dict[str, Any]:
+        base: Dict[str, Any] = {"command": command}
+        if "id" in msg:
+            base["id"] = msg["id"]
+        else:
+            base["id"] = None
+        return base
+
+    def _ok(self, msg: Dict[str, Any], command: str, value: Any = None) -> Dict[str, Any]:
+        out = self._response_base(msg, command)
+        out.update({"type": "ack", "ok": True, "message": "ok"})
+        if value is not None:
+            out["value"] = value
+        return out
+
+    def _err(self, msg: Dict[str, Any], command: str, code: str, message: str) -> Dict[str, Any]:
+        out = self._response_base(msg, command)
+        out.update({"type": "error", "ok": False, "code": code, "message": message})
+        return out
+
+    def _finish_gesture(self, now_ms: int) -> None:
+        if self._gesture_playing:
+            name = self._active_gesture or ""
+            self._gesture_playing = False
+            self._event("gesture_finished", 0, now_ms, name)
+
+    def _stop_all(self, stop_gesture: bool = True) -> None:
+        for f in self.fingers:
+            f.stop()
+        if stop_gesture:
+            self._gesture_playing = False
+            self._active_gesture = None
+
+    def _camera_ok(self, source: str, now_ms: int) -> None:
+        if self.mode != "CAMERA" or source != "camera":
+            return
+        if self.camera_link_lost:
+            self.camera_link_lost = False
+            self._event("camera_link_restored", 0, now_ms, "camera control restored")
+        self.last_camera_command_ms = int(now_ms)
+
+    # -- gesture helpers --------------------------------------------------
+    def _find_gesture(self, name: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(name, str):
+            return None
+        if name in BUILTIN_GESTURES:
+            return BUILTIN_GESTURES[name]
+        if name in self.custom_gestures:
+            return self.custom_gestures[name]
+        return None
+
+    def _apply_fractions(self, fractions: Iterable[float]) -> Tuple[int, Optional[str]]:
+        applied = 0
+        first_code: Optional[str] = None
+        for f, frac in zip(self.fingers, fractions):
+            if not f.controllable:
+                if first_code is None:
+                    first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
+                continue
+            f.set_target(f.angle_for_fraction(float(frac)))
+            applied += 1
+        if applied == 0:
+            return 0, first_code or "NOT_READY"
+        return applied, None
+
+    def _apply_pose_targets(self, targets: Iterable[float]) -> Tuple[int, Optional[str]]:
+        applied = 0
+        first_code: Optional[str] = None
+        for f, angle in zip(self.fingers, targets):
+            if not f.controllable:
+                if first_code is None:
+                    first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
+                continue
+            f.set_target(float(angle))
+            applied += 1
+        if applied == 0:
+            return 0, first_code or "NOT_READY"
+        return applied, None
+
+    # -- command entry point ---------------------------------------------
+    def handle_command(self, msg: Dict[str, Any], now_ms: Optional[int] = None) -> Dict[str, Any]:
+        if now_ms is None:
+            now_ms = int(time.monotonic() * 1000)
+        if not isinstance(msg, dict):
+            return self._err({}, "", "INVALID_JSON", "message must be a JSON object")
+        if "id" in msg and not _is_int(msg["id"]):
+            return self._err(msg, "", "INVALID_ARGUMENT", "id must be an integer")
+        command = msg.get("command")
+        if not isinstance(command, str) or not command:
+            return self._err(msg, "", "INVALID_COMMAND", "command must be a non-empty string")
+        source = msg.get("source", "manual")
+        if not isinstance(source, str) or source not in SOURCES:
+            return self._err(msg, command, "INVALID_ARGUMENT", "unknown source")
+
+        if command == "PING":
+            return {"type": "pong", "id": msg.get("id"), "ok": True,
+                    "firmware": FIRMWARE_VERSION, "timestamp_ms": int(now_ms), "simulated": True}
+        if command == "HELLO":
+            out = self._ok(msg, command)
+            out.update({"protocol": 1, "firmware": FIRMWARE_VERSION, "board": "Simulated hand",
+                        "mcu": "software simulation", "simulated": True, "fingers": 5})
+            return out
+        if command in ("GET_STATUS", "GET_CURRENT"):
+            return self._ok(msg, command)
+        if command == "GET_CONFIG":
+            out = self._ok(msg, command)
+            out.update({"config": self._config_payload()})
+            return out
+        if command == "LIST_GESTURES":
+            return {"type": "gestures", "id": msg.get("id"), "active": self._active_gesture or "",
+                    "playing": self._gesture_playing, "gestures": self._gesture_list()}
+
+        if command in ("EMERGENCY_STOP", "ESTOP"):
+            reason = msg.get("reason", "emergency stop")
+            if not isinstance(reason, str):
+                return self._err(msg, command, "INVALID_ARGUMENT", "reason must be a string")
+            was = self.estop
+            self.estop = True
+            self.estop_reason = reason or "emergency stop"
+            self._stop_all()
+            for f in self.fingers:
+                self._disable_finger(f, hold=True)
+            self.mode = "SAFE"
+            self.camera_link_lost = False
+            if not was:
+                self._event("estop", 0, now_ms, self.estop_reason)
+            return self._ok(msg, command)
+
+        if command == "CLEAR_ESTOP":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            if self.estop:
+                if any(f.fault for f in self.fingers):
+                    return self._err(msg, command, "FAULT_ACTIVE", "reset finger faults before clearing e-stop")
+                self.estop = False
+                self.estop_reason = ""
+                self._event("estop_cleared", 0, now_ms, "emergency stop cleared")
+            return self._ok(msg, command)
+
+        if command == "SET_SAFE_BEHAVIOR":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            behavior = msg.get("behavior")
+            if behavior not in ("hold", "stop"):
+                return self._err(msg, command, "INVALID_ARGUMENT", "behavior must be hold or stop")
+            self.safe_behavior = behavior
+            return self._ok(msg, command)
+
+        if command == "SET_MODE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            mode = msg.get("mode")
+            if not isinstance(mode, str) or mode not in MODES:
+                return self._err(msg, command, "INVALID_ARGUMENT", "mode is invalid")
+            if self.estop and mode != "SAFE":
+                return self._err(msg, command, "FAULT_ACTIVE", "emergency stop is latched")
+            if mode != self.mode:
+                self._stop_all()
+                self.mode = mode
+                if mode == "CAMERA":
+                    self.camera_link_lost = False
+                    self.last_camera_command_ms = int(now_ms)
+                self._event("mode_change", 0, now_ms, f"mode -> {mode}")
+            return self._ok(msg, command)
+
+        # E-stop has priority over every motion/playback command, matching the
+        # firmware's requireMotion() check (FAULT_ACTIVE, not WRONG_MODE).
+        if self.estop and command in ("SET_POSITION", "SET_POSITIONS", "JOG", "OPEN", "CLOSE",
+                                      "LOAD_POSE", "PLAY_GESTURE"):
+            return self._err(msg, command, "FAULT_ACTIVE", "emergency stop is latched")
+
+        if command == "SET_POSITION":
+            finger, err = self._finger_index(msg.get("finger"))
+            if err or not _is_number(msg.get("position")):
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger (int) and position (number) are required")
+            if finger is None:
+                return self._err(msg, command, "INVALID_ARGUMENT", "invalid finger")
+            if not self._allows(self.mode, source, "motion"):
+                return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            f = self.fingers[finger]
+            if f.fault:
+                return self._err(msg, command, "FAULT_ACTIVE", "finger fault active")
+            if not f.controllable:
+                return self._err(msg, command, "DISABLED", "finger is disabled or relaxed")
+            pos = float(msg["position"])
+            if pos < f.min_angle or pos > f.max_angle:
+                return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
+            f.set_target(pos)
+            self._camera_ok(source, now_ms)
+            return self._ok(msg, command, pos)
+
+        if command == "SET_POSITIONS":
+            positions = msg.get("positions")
+            if not isinstance(positions, list) or len(positions) != 5 or not all(_is_number(p) for p in positions):
+                return self._err(msg, command, "INVALID_ARGUMENT", "positions must be an array of 5 finite numbers")
+            if not self._allows(self.mode, source, "motion"):
+                return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            for f, pos in zip(self.fingers, positions):
+                if float(pos) < f.min_angle or float(pos) > f.max_angle:
+                    return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
+            applied, code = self._apply_pose_targets([float(p) for p in positions])
+            if applied == 0:
+                return self._err(msg, command, code or "DISABLED", "no finger accepted the command")
+            self._camera_ok(source, now_ms)
+            return self._ok(msg, command, applied)
+
+        if command == "JOG":
+            finger, err = self._finger_index(msg.get("finger"))
+            if err or finger is None or not _is_number(msg.get("delta")):
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger (int) and delta (number) are required")
+            if not self._allows(self.mode, source, "motion"):
+                return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            f = self.fingers[finger]
+            if f.fault:
+                return self._err(msg, command, "FAULT_ACTIVE", "finger fault active")
+            if not f.controllable:
+                return self._err(msg, command, "DISABLED", "finger is disabled or relaxed")
+            delta = float(msg["delta"])
+            if abs(delta) > 180.0:
+                return self._err(msg, command, "OUT_OF_RANGE", "jog delta is too large")
+            goal = _clamp(f.target + delta, f.min_angle, f.max_angle)
+            f.set_target(goal)
+            self._camera_ok(source, now_ms)
+            return self._ok(msg, command, goal)
+
+        if command in ("OPEN", "CLOSE"):
+            is_open = command == "OPEN"
+            finger_val = msg.get("finger", 0)
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            if not self._allows(self.mode, source, "motion"):
+                return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            indices = range(5) if finger_val == 0 else [finger_val - 1]
+            applied = 0
+            first_code: Optional[str] = None
+            for i in indices:
+                f = self.fingers[i]
+                if not f.controllable:
+                    if first_code is None:
+                        first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
+                    continue
+                f.set_target(f.open_angle if is_open else f.closed_angle)
+                applied += 1
+            if applied == 0:
+                return self._err(msg, command, first_code or "DISABLED", "no finger is enabled")
+            self._camera_ok(source, now_ms)
+            return self._ok(msg, command, applied)
+
+        if command == "LOAD_POSE":
+            name = msg.get("name")
+            if not isinstance(name, str):
+                return self._err(msg, command, "INVALID_ARGUMENT", "name is required")
+            if not self._allows(self.mode, source, "motion"):
+                return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            gesture = self._find_gesture(name)
+            if gesture is None:
+                return self._err(msg, command, "NOT_FOUND", "item not found")
+            applied, code = self._apply_fractions(gesture["fractions"])
+            if applied == 0:
+                return self._err(msg, command, code or "DISABLED", "no finger is enabled")
+            self._camera_ok(source, now_ms)
+            return self._ok(msg, command, applied)
+
+        if command == "PLAY_GESTURE":
+            name = msg.get("name")
+            if not isinstance(name, str) or not name:
+                return self._err(msg, command, "INVALID_ARGUMENT", "name is required")
+            if not self._allows(self.mode, source, "playback"):
+                return self._err(msg, command, "WRONG_MODE", "gesture playback needs GESTURE mode")
+            gesture = self._find_gesture(name)
+            if gesture is None:
+                return self._err(msg, command, "NOT_FOUND", "item not found")
+            applied, code = self._apply_fractions(gesture["fractions"])
+            if applied == 0:
+                return self._err(msg, command, code or "DISABLED", "no finger is enabled")
+            self._active_gesture = name
+            self._gesture_playing = True
+            self._active_keyframes = [{"fractions": list(gesture["fractions"]),
+                                        "duration_ms": int(gesture.get("duration_ms", 700))}]
+            self._gesture_keyframe = 0
+            self._gesture_start_ms = int(now_ms)
+            self._gesture_generation += 1
+            self._event("gesture_started", 0, now_ms, name)
+            return self._ok(msg, command)
+
+        if command == "STOP":
+            finger_val = msg.get("finger", 0)
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            if finger_val == 0:
+                self._stop_all()
+            else:
+                self.fingers[finger_val - 1].stop()
+                if self.mode == "GESTURE":
+                    self._finish_gesture(now_ms)
+            return self._ok(msg, command)
+
+        if command == "ENABLE":
+            if not self._allows(self.mode, source, "enable"):
+                code = "WRONG_MODE" if source == "system" else "SOURCE_NOT_ALLOWED"
+                return self._err(msg, command, code, "enable is not allowed in this mode")
+            finger_val = msg.get("finger", 0)
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            indices = range(5) if finger_val == 0 else [finger_val - 1]
+            applied = 0
+            first_code: Optional[str] = None
+            for i in indices:
+                f = self.fingers[i]
+                if f.fault:
+                    if first_code is None:
+                        first_code = "FAULT_ACTIVE"
+                    continue
+                f.enabled = True
+                f.relaxed = False
+                applied += 1
+            if applied == 0:
+                return self._err(msg, command, first_code or "NOT_READY", "no finger could be enabled")
+            return self._ok(msg, command, applied)
+
+        if command in ("DISABLE", "RELAX"):
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            finger_val = msg.get("finger", 0)
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            indices = range(5) if finger_val == 0 else [finger_val - 1]
+            for i in indices:
+                self._disable_finger(self.fingers[i], hold=(command == "DISABLE"))
+            if command == "RELAX":
+                self._finish_gesture(now_ms)
+            return self._ok(msg, command)
+
+        if command == "RESET_FAULT":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            finger_val = msg.get("finger", 0)
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            indices = range(5) if finger_val == 0 else [finger_val - 1]
+            failed = False
+            for i in indices:
+                f = self.fingers[i]
+                if not f.fault:
+                    continue
+                if f.current > f.effective_warn:
+                    failed = True
+                    continue
+                f.fault = False
+                f.enabled = False
+                f.stop()
+                f.contact = False
+                f.warning = False
+                f.overload_timer_ms = 0.0
+                f.injected_current = None
+                f._previous_fault = False
+            if failed:
+                return self._err(msg, command, "FAULT_ACTIVE", "overload is still present")
+            return self._ok(msg, command)
+
+        if command == "SET_SPEED":
+            finger, err = self._finger_index(msg.get("finger"))
+            if err or finger is None or not _is_number(msg.get("speed")):
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger (int) and speed (number) are required")
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            f = self.fingers[finger]
+            if f.fault or not f.controllable:
+                return self._err(msg, command, "FAULT_ACTIVE" if f.fault else "DISABLED", "finger is not controllable")
+            speed = float(msg["speed"])
+            has_accel, has_jerk = "accel" in msg, "jerk" in msg
+            if has_accel != has_jerk:
+                return self._err(msg, command, "INVALID_ARGUMENT", "accel and jerk must be supplied together")
+            if speed <= 0 or speed > f.max_speed:
+                return self._err(msg, command, "OUT_OF_RANGE", "speed outside allowed range")
+            accel_new, jerk_new = f.accel_base, f.jerk_base
+            if has_accel:
+                if not _is_number(msg["accel"]) or not _is_number(msg["jerk"]):
+                    return self._err(msg, command, "INVALID_ARGUMENT", "accel and jerk must be numbers")
+                accel_new, jerk_new = float(msg["accel"]), float(msg["jerk"])
+                if accel_new <= 0 or jerk_new <= 0 or accel_new > f.max_accel or jerk_new > f.max_jerk:
+                    return self._err(msg, command, "OUT_OF_RANGE", "accel or jerk outside allowed range")
+            f.speed_base, f.accel_base, f.jerk_base = speed, accel_new, jerk_new
+            return self._ok(msg, command, speed)
+
+        if command == "SET_PROFILE":
+            finger, err = self._finger_index(msg.get("finger"))
+            profile = msg.get("profile")
+            if err or finger is None or not isinstance(profile, str) or profile not in PROFILES:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger and profile (linear|trapezoid|scurve) required")
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            f = self.fingers[finger]
+            if f.fault or not f.controllable:
+                return self._err(msg, command, "FAULT_ACTIVE" if f.fault else "DISABLED", "finger is not controllable")
+            f.profile = profile
+            f.acceleration = 0.0
+            return self._ok(msg, command)
+
+        if command == "SET_GRIP_PROFILE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            finger_val = msg.get("finger", 0)
+            profile = msg.get("profile")
+            if not _is_int(finger_val) or finger_val < 0 or finger_val > 5 or profile not in GRIP_CURRENT:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger (0..5) and profile (gentle|normal|firm) required")
+            indices = range(5) if finger_val == 0 else [finger_val - 1]
+            for i in indices:
+                self.fingers[i].grip_profile = profile
+            return self._ok(msg, command, len(list(indices)))
+
+        if command == "CALIBRATE":
+            return self._handle_calibrate(msg, source, command)
+
+        if command == "SAVE_POSE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            name = msg.get("name")
+            if not isinstance(name, str) or not NAME_RE.match(name):
+                return self._err(msg, command, "INVALID_ARGUMENT", "name must match [A-Za-z0-9_-]{1,23}")
+            if name in BUILTIN_GESTURES:
+                return self._err(msg, command, "INVALID_ARGUMENT", "built-in gesture names are reserved")
+            if name not in self.custom_gestures and len(self.custom_gestures) >= 8:
+                return self._err(msg, command, "STORAGE_FULL", "gesture storage is full")
+            fractions = [f.fraction(f.target) for f in self.fingers]
+            self.custom_gestures[name] = {"fractions": fractions, "duration_ms": 700, "builtin": False}
+            return self._ok(msg, command)
+
+        if command == "DELETE_POSE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            name = msg.get("name")
+            if not isinstance(name, str):
+                return self._err(msg, command, "INVALID_ARGUMENT", "name is required")
+            if name in BUILTIN_GESTURES:
+                return self._err(msg, command, "INVALID_ARGUMENT", "built-in gestures cannot be removed")
+            if name not in self.custom_gestures:
+                return self._err(msg, command, "NOT_FOUND", "item not found")
+            del self.custom_gestures[name]
+            return self._ok(msg, command)
+
+        return self._err(msg, command, "UNKNOWN_COMMAND", "command is not supported")
+
+    # -- calibration ------------------------------------------------------
+    def _handle_calibrate(self, msg: Dict[str, Any], source: str, command: str) -> Dict[str, Any]:
+        action = msg.get("action")
+        finger, err = self._finger_index(msg.get("finger"))
+        if not isinstance(action, str) or err or finger is None:
+            return self._err(msg, command, "INVALID_ARGUMENT", "action (string) and finger (int) are required")
+        if not self._allows(self.mode, source, "calibration"):
+            return self._err(msg, command, "WRONG_MODE", "calibration needs CALIBRATION mode")
+        f = self.fingers[finger]
+        if action in ("set_open", "set_closed"):
+            if action == "set_open":
+                f.open_angle = f.position
+                f.open_calibrated = True
+            else:
+                f.closed_angle = f.position
+                f.closed_calibrated = True
+            f.calibrated = f.open_calibrated and f.closed_calibrated
+            return self._ok(msg, command, f.position)
+        if action == "set_limits":
+            lo, hi = msg.get("min"), msg.get("max")
+            if not _is_number(lo) or not _is_number(hi):
+                return self._err(msg, command, "INVALID_ARGUMENT", "set_limits requires numeric min and max")
+            lo, hi = float(lo), float(hi)
+            if (lo >= hi or lo < 0.0 or hi > 180.0 or f.open_angle < lo or f.open_angle > hi
+                    or f.closed_angle < lo or f.closed_angle > hi or abs(f.open_angle - f.closed_angle) < 1.0):
+                return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
+            f.min_angle, f.max_angle = lo, hi
+            f.position = _clamp(f.position, lo, hi)
+            f.target = _clamp(f.target, lo, hi)
+            return self._ok(msg, command)
+        if action == "set_current_baseline":
+            if f.moving:
+                return self._err(msg, command, "BUSY", "finger is moving")
+            f.baseline = f.current
+            f.idle_current = f.current
+            f.movement_current = f.current
+            f.deviation = 0.0
+            f.contact = False
+            f.peak_current = f.current
+            f.baseline_calibrated = True
+            return self._ok(msg, command, f.baseline)
+        if action == "set_force_calibration":
+            slope = msg.get("n_per_a", msg.get("slope"))
+            offset = msg.get("offset_n")
+            if not _is_number(slope) or not _is_number(offset) or float(slope) <= 0:
+                return self._err(msg, command, "INVALID_ARGUMENT", "set_force_calibration requires n_per_a and offset_n")
+            f.force_calibrated = True
+            f.force_n_per_a = float(slope)
+            f.force_offset_n = float(offset)
+            return self._ok(msg, command, float(slope))
+        if action == "clear_force_calibration":
+            f.force_calibrated = False
+            return self._ok(msg, command)
+        return self._err(msg, command, "INVALID_ARGUMENT", "unknown calibration action")
+
+    # -- helpers used by commands ----------------------------------------
+    def _disable_finger(self, f: SimFinger, hold: bool) -> None:
+        f.stop()
+        f.enabled = False
+        if not hold:
+            f.relaxed = True
+
+    def _gesture_list(self) -> List[Dict[str, Any]]:
+        out = []
+        for name, g in BUILTIN_GESTURES.items():
+            out.append({"name": name, "builtin": True, "keyframes": 1, "fractions": list(g["fractions"])})
+        for name, g in self.custom_gestures.items():
+            out.append({"name": name, "builtin": False, "keyframes": 1, "fractions": list(g["fractions"])})
+        return out
+
+    def _config_payload(self) -> Dict[str, Any]:
+        cfg = self.robot_config
+        return {
+            "simulated": True,
+            "firmware": FIRMWARE_VERSION,
+            "mcu": "software simulation",
+            "board": "Simulated five-finger hand",
+            "finger_count": 5,
+            "adc": {"resolution_bits": 12, "full_scale_volts": ADC_FULL_SCALE,
+                    "attenuation_db": 6.0, "max_count": 4095},
+            "wiring": {"shunt_bank_ohms": SHUNT_OHMS, "cs_series_ohms": 1000.0,
+                       "led_gpio": 23, "i2c_available": False,
+                       "servo_gpio": [f["servo_gpio"] for f in cfg["fingers"]],
+                       "current_gpio": [f["current_gpio"] for f in cfg["fingers"]],
+                       "input_gpio": [f["input_gpio"] for f in cfg["fingers"]]},
+            "hardware": cfg.get("hardware", {}),
+            "grip_profiles": cfg.get("grip_profiles", {}),
+            "fingers": cfg["fingers"],
+        }
+
+    # -- periodic update --------------------------------------------------
+    def tick(self, dt_s: float, now_ms: int) -> None:
+        if dt_s <= 0:
+            return
+        dt_s = min(dt_s, 0.1)
+        for f in self.fingers:
+            f.update_motion(dt_s)
+            for event_name, message in f.update_current(dt_s, now_ms):
+                self._event(event_name, f.id, now_ms, message)
+
+        if self.mode == "CAMERA" and not self.estop:
+            if self.last_camera_command_ms is None:
+                self.last_camera_command_ms = int(now_ms)
+            if int(now_ms) - self.last_camera_command_ms > CAMERA_TIMEOUT_MS:
+                if not self.camera_link_lost:
+                    self.camera_link_lost = True
+                    if self.safe_behavior == "stop":
+                        self._stop_all()
+                    self._event("camera_link_lost", 0, now_ms, "camera command timeout")
+
+        if self._gesture_playing and self._active_gesture:
+            if int(now_ms) - self._gesture_start_ms >= 700:
+                self._finish_gesture(now_ms)
+
+    def inject_overload(self, finger: int, current_a: float) -> None:
+        """Test hook: force a simulated current for finger 1..5 (None clears)."""
+        if 1 <= finger <= 5:
+            self.fingers[finger - 1].injected_current = current_a if current_a is not None else None
+
+    # -- telemetry --------------------------------------------------------
+    def telemetry(self, now_ms: int) -> Dict[str, Any]:
+        fingers = []
+        for f in self.fingers:
+            force = None
+            if f.force_calibrated:
+                force = max(0.0, f.force_n_per_a * f.current + f.force_offset_n)
+            fingers.append({
+                "id": f.id,
+                "name": f.name,
+                "available": True,
+                "enabled": f.enabled,
+                "relaxed": f.relaxed,
+                "fault": f.fault,
+                "fault_code": "OVERCURRENT" if f.fault else "NONE",
+                "calibrated": f.calibrated,
+                "calibration_status": "calibrated" if f.calibrated else "uncalibrated",
+                "open_calibrated": f.open_calibrated,
+                "closed_calibrated": f.closed_calibrated,
+                "baseline_calibrated": f.baseline_calibrated,
+                "contact_detected": f.contact,
+                "overcurrent_warning": f.warning,
+                "moving": f.moving,
+                "commanded_position": round(f.position, 4),
+                "estimated_position": round(f.position, 4),
+                "target_position": round(f.target, 4),
+                "position_feedback": "open_loop_trajectory",
+                "current": round(f.current, 5),
+                "peak_current": round(f.peak_current, 5),
+                "raw_adc": int(f.raw_adc),
+                "filtered_adc": round(f.filtered_adc, 2),
+                "shunt_voltage": round(f.shunt_voltage, 5),
+                "baseline_current": round(f.baseline, 5),
+                "idle_current": round(f.idle_current, 5),
+                "movement_current": round(f.movement_current, 5),
+                "current_deviation": round(f.deviation, 5),
+                "load_level": round(f.load_level, 4),
+                "estimated_force_n": round(force, 3) if force is not None else None,
+                "force_calibrated": f.force_calibrated,
+                "speed_limit": round(f.speed_limit, 3),
+                "max_current": round(f.effective_max, 4),
+                "motion_profile": f.profile,
+                "grip_profile": f.grip_profile,
+                "min_angle": f.min_angle,
+                "max_angle": f.max_angle,
+                "open_angle": f.open_angle,
+                "closed_angle": f.closed_angle,
+                "servo_gpio": f.cfg["servo_gpio"],
+                "current_gpio": f.cfg["current_gpio"],
+                "input_gpio": f.cfg["input_gpio"],
+            })
+        return {
+            "type": "telemetry",
+            "protocol": 1,
+            "firmware": FIRMWARE_VERSION,
+            "board": "Simulated five-finger hand",
+            "mcu": "software simulation",
+            "simulated": True,
+            "timestamp_ms": int(now_ms),
+            "mode": self.mode,
+            "estop": self.estop,
+            "estop_reason": self.estop_reason,
+            "camera_link_lost": self.camera_link_lost,
+            "camera_loss_behavior": self.safe_behavior,
+            "gesture_playing": self._gesture_playing,
+            "active_gesture": self._active_gesture or "",
+            "configured_fingers": 5,
+            "position_feedback_available": False,
+            "position_feedback_source": "none",
+            "inputs": list(self._inputs),
+            "fingers": fingers,
+        }

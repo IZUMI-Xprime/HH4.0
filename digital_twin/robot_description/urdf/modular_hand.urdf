@@ -1,0 +1,202 @@
+<?xml version="1.0"?>
+<!--
+  PLACEHOLDER ROBOT DESCRIPTION — NOT THE FINAL MECHANICAL MODEL.
+
+  This URDF is a five-finger kinematic placeholder made from primitive boxes.
+  It exists so the ROS 2 bridge, robot_state_publisher, RViz2 and browser twin
+  can be developed before the real CAD/URDF is available. It is intentionally
+  simple: one revolute joint per finger, with three rigid visual segments.
+
+  To integrate the real URDF:
+    1. Replace this file (keep the filename or pass urdf_file at launch).
+    2. Update joint names in digital_twin/joint_mapping.yaml.
+    3. Adjust direction, zero_offset_deg, offset_rad and limits there.
+    4. Add one mapping entry per URDF joint if a finger has several joints.
+    5. Re-run the bridge/launch; no firmware or dashboard changes are needed.
+
+  Frames: x forward (fingers extend +x), y left, z up. Units: metres, radians.
+  Joint axis +y curls +x toward -z for a positive angle.
+-->
+<robot name="modular_hand">
+
+  <material name="palm_dark"><color rgba="0.16 0.22 0.29 1.0"/></material>
+  <material name="placeholder_thumb"><color rgba="0.22 0.78 0.82 1.0"/></material>
+  <material name="placeholder_index"><color rgba="0.55 0.85 0.70 1.0"/></material>
+  <material name="placeholder_middle"><color rgba="0.95 0.72 0.35 1.0"/></material>
+  <material name="placeholder_ring"><color rgba="0.72 0.58 0.95 1.0"/></material>
+  <material name="placeholder_little"><color rgba="0.55 0.75 0.98 1.0"/></material>
+
+  <link name="hand_base">
+    <visual>
+      <origin xyz="-0.005 0.0 0.0" rpy="0 0 0"/>
+      <geometry><box size="0.086 0.10 0.024"/></geometry>
+      <material name="palm_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.064 0.0 0.0" rpy="0 0 0"/>
+      <geometry><box size="0.040 0.060 0.030"/></geometry>
+      <material name="palm_dark"/>
+    </visual>
+    <inertial>
+      <origin xyz="-0.02 0 0" rpy="0 0 0"/>
+      <mass value="0.20"/>
+      <inertia ixx="0.00025" ixy="0" ixz="0" iyy="0.00018" iyz="0" izz="0.00035"/>
+    </inertial>
+  </link>
+
+  <!-- Thumb: shorter placeholder segments, offset to the side of the palm. -->
+  <link name="thumb_link">
+    <visual>
+      <origin xyz="0.020 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.038 0.016 0.014"/></geometry>
+      <material name="placeholder_thumb"/>
+    </visual>
+    <visual>
+      <origin xyz="0.053 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.030 0.014 0.012"/></geometry>
+      <material name="placeholder_thumb"/>
+    </visual>
+    <visual>
+      <origin xyz="0.080 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.012 0.010"/></geometry>
+      <material name="placeholder_thumb"/>
+    </visual>
+    <inertial>
+      <origin xyz="0.045 0 0" rpy="0 0 0"/>
+      <mass value="0.020"/>
+      <inertia ixx="0.000012" ixy="0" ixz="0" iyy="0.000020" iyz="0" izz="0.000020"/>
+    </inertial>
+  </link>
+  <joint name="thumb_joint" type="revolute">
+    <parent link="hand_base"/>
+    <child link="thumb_link"/>
+    <origin xyz="0.016 0.050 0.003" rpy="0 -0.12 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="0.2" velocity="3.0"/>
+  </joint>
+
+  <!-- Index finger (3 rigid phalanx visuals, driven as one placeholder joint). -->
+  <link name="index_link">
+    <visual>
+      <origin xyz="0.025 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.046 0.018 0.016"/></geometry>
+      <material name="placeholder_index"/>
+    </visual>
+    <visual>
+      <origin xyz="0.066 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.032 0.016 0.014"/></geometry>
+      <material name="placeholder_index"/>
+    </visual>
+    <visual>
+      <origin xyz="0.098 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.026 0.014 0.012"/></geometry>
+      <material name="placeholder_index"/>
+    </visual>
+    <inertial>
+      <origin xyz="0.060 0 0" rpy="0 0 0"/>
+      <mass value="0.030"/>
+      <inertia ixx="0.000020" ixy="0" ixz="0" iyy="0.000035" iyz="0" izz="0.000035"/>
+    </inertial>
+  </link>
+  <joint name="index_joint" type="revolute">
+    <parent link="hand_base"/>
+    <child link="index_link"/>
+    <origin xyz="0.038 0.024 0.003" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="0.2" velocity="3.0"/>
+  </joint>
+
+  <!-- Middle finger -->
+  <link name="middle_link">
+    <visual>
+      <origin xyz="0.027 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.050 0.018 0.016"/></geometry>
+      <material name="placeholder_middle"/>
+    </visual>
+    <visual>
+      <origin xyz="0.070 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.034 0.016 0.014"/></geometry>
+      <material name="placeholder_middle"/>
+    </visual>
+    <visual>
+      <origin xyz="0.104 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.028 0.014 0.012"/></geometry>
+      <material name="placeholder_middle"/>
+    </visual>
+    <inertial>
+      <origin xyz="0.063 0 0" rpy="0 0 0"/>
+      <mass value="0.032"/>
+      <inertia ixx="0.000021" ixy="0" ixz="0" iyy="0.000038" iyz="0" izz="0.000038"/>
+    </inertial>
+  </link>
+  <joint name="middle_joint" type="revolute">
+    <parent link="hand_base"/>
+    <child link="middle_link"/>
+    <origin xyz="0.042 0.0 0.003" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="0.2" velocity="3.0"/>
+  </joint>
+
+  <!-- Ring finger -->
+  <link name="ring_link">
+    <visual>
+      <origin xyz="0.024 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.044 0.017 0.015"/></geometry>
+      <material name="placeholder_ring"/>
+    </visual>
+    <visual>
+      <origin xyz="0.063 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.030 0.015 0.013"/></geometry>
+      <material name="placeholder_ring"/>
+    </visual>
+    <visual>
+      <origin xyz="0.093 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.013 0.011"/></geometry>
+      <material name="placeholder_ring"/>
+    </visual>
+    <inertial>
+      <origin xyz="0.056 0 0" rpy="0 0 0"/>
+      <mass value="0.028"/>
+      <inertia ixx="0.000018" ixy="0" ixz="0" iyy="0.000032" iyz="0" izz="0.000032"/>
+    </inertial>
+  </link>
+  <joint name="ring_joint" type="revolute">
+    <parent link="hand_base"/>
+    <child link="ring_link"/>
+    <origin xyz="0.038 -0.024 0.003" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="0.2" velocity="3.0"/>
+  </joint>
+
+  <!-- Little finger -->
+  <link name="little_link">
+    <visual>
+      <origin xyz="0.019 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.034 0.015 0.013"/></geometry>
+      <material name="placeholder_little"/>
+    </visual>
+    <visual>
+      <origin xyz="0.050 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.026 0.013 0.011"/></geometry>
+      <material name="placeholder_little"/>
+    </visual>
+    <visual>
+      <origin xyz="0.074 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.020 0.011 0.010"/></geometry>
+      <material name="placeholder_little"/>
+    </visual>
+    <inertial>
+      <origin xyz="0.045 0 0" rpy="0 0 0"/>
+      <mass value="0.022"/>
+      <inertia ixx="0.000012" ixy="0" ixz="0" iyy="0.000022" iyz="0" izz="0.000022"/>
+    </inertial>
+  </link>
+  <joint name="little_joint" type="revolute">
+    <parent link="hand_base"/>
+    <child link="little_link"/>
+    <origin xyz="0.030 -0.046 0.003" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="0.2" velocity="3.0"/>
+  </joint>
+
+</robot>

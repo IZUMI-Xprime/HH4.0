@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# PlatformIO / Firmware build artifacts
+.pio/
+firmware/src/secrets.h
+
+# Host C++ firmware test binaries
+tests/firmware/*.dll
+tests/firmware/*.exe
+tests/firmware/*.pyd
+tests/firmware/*.so
+tests/firmware/*.o
+
+# Runtime session logs and local calibration/state
+dashboard/backend/data/logs/*.jsonl
+dashboard/backend/data/poses.json
+vision/calibration.json
+
+# Tooling / IDE
+.freebuff/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,38 @@
+# Built-in gesture library. Fractions are per finger in Servo_1..Servo_5 order:
+#   0.0 = calibrated open position
+#   1.0 = calibrated closed position
+# The firmware has the same built-in gestures in firmware/src/GestureLibrary.cpp.
+# Saved custom poses are stored at runtime by the firmware (RAM) and by the
+# dashboard backend (dashboard/backend/data/poses.json).
+version: 1
+gestures:
+  open_hand:
+    description: All five fingers open
+    keyframes:
+      - fractions: [0.0, 0.0, 0.0, 0.0, 0.0]
+        duration_ms: 700
+  closed_fist:
+    description: All five fingers closed
+    keyframes:
+      - fractions: [1.0, 1.0, 1.0, 1.0, 1.0]
+        duration_ms: 700
+  pointing:
+    description: Index extended, other fingers closed
+    keyframes:
+      - fractions: [1.0, 0.0, 1.0, 1.0, 1.0]
+        duration_ms: 700
+  peace:
+    description: Index and middle extended, thumb/ring/little closed
+    keyframes:
+      - fractions: [1.0, 0.0, 0.0, 1.0, 1.0]
+        duration_ms: 700
+  thumbs_up:
+    description: Thumb open, other fingers closed
+    keyframes:
+      - fractions: [0.0, 1.0, 1.0, 1.0, 1.0]
+        duration_ms: 700
+  pinch:
+    description: Thumb and index near closed, middle/ring/little open
+    keyframes:
+      - fractions: [0.85, 0.85, 0.10, 0.10, 0.10]
+        duration_ms: 700

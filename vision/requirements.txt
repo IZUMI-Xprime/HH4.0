@@ -1,0 +1,6 @@
+numpy>=1.24
+opencv-python>=4.8
+PyYAML>=6.0
+mediapipe>=0.10.14
+websockets>=12
+pyserial>=3.5

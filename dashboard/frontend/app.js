@@ -1,0 +1,1412 @@
+/* Modular Hand Control Deck — frontend logic.
+ * Pure browser JavaScript, no framework or external assets.
+ * The backend WebSocket (/ws/dashboard) is the only command channel.
+ */
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const round = (v, n = 2) => Number(Number(v).toFixed(n));
+  const fmt = (v, n = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(n) : "—");
+  const FINGER_LABELS = ["THUMB", "INDEX", "MIDDLE", "RING", "LITTLE"];
+  const SAFE_NAME_RE = /^[A-Za-z0-9_-]{1,23}$/;
+  const BUILTIN_NAMES = new Set(["open_hand", "closed_fist", "pointing", "peace", "thumbs_up", "pinch"]);
+  const HEALTH_LABELS = {
+    persistent_overload: "overload",
+    unusual_idle_current: "unusual idle current",
+    high_movement_current: "high move current",
+    possible_disconnected_actuator: "possible disconnected actuator",
+  };
+
+  const state = {
+    ws: null,
+    wsConnected: false,
+    wsRetry: 900,
+    nextRequestId: 1,
+    pending: new Map(),
+    hello: null,
+    config: null,
+    telemetry: null,
+    health: null,
+    device: { connected: false, simulated: false, description: "connecting", mode: "simulate" },
+    poses: [],
+    gestures: [],
+    gestureSignature: "",
+    estop: false,
+    sim: false,
+    cards: new Map(),
+    calibrationRows: new Map(),
+    calibrationVisible: false,
+    activeDrawerTab: "gestures",
+    selectedGrip: "normal",
+    lastBannerSignature: "",
+    eventCount: 0,
+    lastMode: null,
+  };
+
+  /* ---------------------------------------------------------------------
+   * Toasts, event feed and banners
+   * ------------------------------------------------------------------- */
+  function toast(title, message, kind = "info", timeout = 4200) {
+    const stack = $("#toast-stack");
+    if (!stack) return;
+    const node = document.createElement("div");
+    node.className = `toast ${kind}`;
+    const strong = document.createElement("strong");
+    strong.textContent = title;
+    const body = document.createElement("span");
+    body.textContent = message;
+    node.append(strong, body);
+    stack.appendChild(node);
+    while (stack.children.length > 4) stack.removeChild(stack.firstElementChild);
+    window.setTimeout(() => {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, timeout);
+  }
+
+  function addEventLine(text, level = "") {
+    const feed = $("#event-feed");
+    if (!feed) return;
+    const line = document.createElement("div");
+    line.className = `event-line ${level}`.trim();
+    const time = document.createElement("span");
+    time.className = "event-time";
+    const now = new Date();
+    time.textContent = now.toLocaleTimeString([], { hour12: false });
+    const msg = document.createElement("span");
+    msg.textContent = text;
+    line.append(time, msg);
+    feed.appendChild(line);
+    state.eventCount += 1;
+    while (feed.children.length > 60) feed.removeChild(feed.firstElementChild);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function setBanner(html, kind) {
+    const banners = $("#banners");
+    if (!banners) return;
+    banners.innerHTML = "";
+    if (!html) return;
+    const node = document.createElement("div");
+    node.className = `banner ${kind}`;
+    node.innerHTML = html;
+    banners.appendChild(node);
+  }
+
+  function updateBanners() {
+    const t = state.telemetry;
+    const items = [];
+    if (state.estop) {
+      const reason = t && t.estop_reason ? ` (${escapeHtml(t.estop_reason)})` : "";
+      items.push([`<strong>Emergency stop latched</strong> Motion is off and the controller is in SAFE mode${reason}. Clear the stop, pick a mode, then enable fingers.`, "danger"]);
+    } else if (!state.wsConnected) {
+      items.push(["<strong>Not connected</strong> Trying to reconnect. Commands cannot be sent.", "danger"]);
+    } else if (state.device && state.device.connected === false) {
+      items.push(["<strong>Controller offline</strong> The backend is running, but the board link is down.", "danger"]);
+    }
+    if (t && t.camera_link_lost) {
+      const behavior = t.camera_loss_behavior === "stop" ? "motion was stopped" : "holding the last commanded position";
+      items.push([`<strong>Camera link lost</strong> No camera update within the watchdog window, so the hand is ${behavior}.`, "warn"]);
+    }
+    const faultFingers = t && t.fingers ? t.fingers.filter((f) => f.fault) : [];
+    if (faultFingers.length) {
+      const names = faultFingers.map((f) => `S${f.id} ${f.name}`).join(", ");
+      items.push([`<strong>Overcurrent stop</strong> ${escapeHtml(names)} stopped. Other fingers still work.`, "warn"]);
+    }
+    if (state.sim) {
+      items.push(["<strong>SIMULATED: TRUE</strong> Positions, currents, and contact states come from software simulation, not physical hardware.", "sim"]);
+    }
+    const signature = items.map((i) => i.join("|")).join("||");
+    if (signature === state.lastBannerSignature) return;
+    state.lastBannerSignature = signature;
+    if (items.length === 1) {
+      setBanner(items[0][0], items[0][1]);
+    } else if (items.length > 1) {
+      const banners = $("#banners");
+      banners.innerHTML = "";
+      for (const [html, kind] of items) {
+        const node = document.createElement("div");
+        node.className = `banner ${kind}`;
+        node.innerHTML = html;
+        banners.appendChild(node);
+      }
+    } else {
+      setBanner("", "");
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  /* ---------------------------------------------------------------------
+   * WebSocket command channel
+   * ------------------------------------------------------------------- */
+  function connect() {
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws/dashboard`);
+    state.ws = ws;
+    ws.onopen = () => {
+      state.wsConnected = true;
+      state.wsRetry = 900;
+      updateLinkChips();
+      addEventLine("dashboard connected to backend", "ok");
+    };
+    ws.onmessage = (event) => {
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch (_err) {
+        return;
+      }
+      handleFrame(frame);
+    };
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.wsConnected = false;
+      updateLinkChips();
+      failAllPending("LINK_DOWN", "dashboard WebSocket closed");
+      updateBanners();
+      window.setTimeout(connect, state.wsRetry);
+      state.wsRetry = Math.min(5000, Math.round(state.wsRetry * 1.5));
+    };
+    ws.onerror = () => {
+      // onclose handles reconnect; avoid duplicate log spam here.
+    };
+  }
+
+  function updateLinkChips() {
+    const chip = $("#chip-ws");
+    if (!chip) return;
+    chip.className = `chip ${state.wsConnected ? "ok" : "danger"}`;
+    chip.querySelector("span").textContent = state.wsConnected ? "Link up" : "Link down";
+  }
+
+  function failAllPending(code, message) {
+    for (const [id, item] of state.pending) {
+      window.clearTimeout(item.timer);
+      item.resolve({ type: "error", id: null, ok: false, code, message });
+      state.pending.delete(id);
+    }
+  }
+
+  function sendCommand(message, opts = {}) {
+    const { silent = false, timeoutMs = 2500 } = opts;
+    return new Promise((resolve) => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        const err = { type: "error", id: null, ok: false, command: message.command, code: "LINK_DOWN", message: "dashboard backend is not connected" };
+        if (!silent) showCommandError(err);
+        resolve(err);
+        return;
+      }
+      const requestId = state.nextRequestId++;
+      const timer = window.setTimeout(() => {
+        if (!state.pending.has(requestId)) return;
+        state.pending.delete(requestId);
+        const err = { type: "error", id: null, ok: false, command: message.command, code: "TIMEOUT", message: "no response from backend" };
+        if (!silent) showCommandError(err);
+        resolve(err);
+      }, timeoutMs);
+      state.pending.set(requestId, {
+        resolve: (response) => {
+          window.clearTimeout(timer);
+          if (!silent && response && response.type === "error") showCommandError(response);
+          resolve(response);
+        },
+        silent,
+        timer,
+      });
+      try {
+        state.ws.send(JSON.stringify({ type: "command", request_id: requestId, message }));
+      } catch (err) {
+        window.clearTimeout(timer);
+        state.pending.delete(requestId);
+        const failure = { type: "error", id: null, ok: false, command: message.command, code: "SEND_FAILED", message: String(err) };
+        if (!silent) showCommandError(failure);
+        resolve(failure);
+      }
+    });
+  }
+
+  function showCommandError(response) {
+    const text = `${response.command || "command"} failed: ${response.code || "ERROR"} (${response.message || "no detail"})`;
+    toast("Command rejected", text, "error");
+    addEventLine(text, "err");
+  }
+
+  function handleFrame(frame) {
+    if (!frame || typeof frame !== "object") return;
+    switch (frame.type) {
+      case "hello":
+        handleHello(frame.data || {});
+        break;
+      case "telemetry":
+        handleTelemetry(frame);
+        break;
+      case "device_status":
+        state.device = frame.data || state.device;
+        if (state.device.simulated) state.sim = true;
+        updateTopChips();
+        updateBanners();
+        break;
+      case "event":
+        handleEvent(frame.data || {});
+        break;
+      case "response": {
+        const item = state.pending.get(frame.request_id);
+        if (item) {
+          state.pending.delete(frame.request_id);
+          item.resolve(frame.response || { type: "error", ok: false, code: "EMPTY", message: "empty response" });
+        }
+        break;
+      }
+      case "pong":
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleHello(data) {
+    state.hello = data;
+    state.config = data.config || null;
+    state.poses = Array.isArray(data.poses) ? data.poses : [];
+    state.device = data.device || state.device;
+    state.sim = Boolean(state.device && state.device.simulated);
+    if (data.log_path) {
+      const logEl = $("#summary-log");
+      if (logEl) {
+        logEl.textContent = data.log_path.split(/[\\/]/).pop();
+        logEl.title = data.log_path;
+      }
+    }
+    const fw = state.device.simulated ? "SIM" : "v1.0.0";
+    const footer = $("#footer-fw");
+    if (footer) footer.textContent = state.device.simulated ? "1.0.0-sim" : "1.0.0";
+    renderPoseList();
+    buildCalibrationRows();
+    refreshGestures();
+    updateTopChips();
+    updateBanners();
+    if (state.device.simulated) {
+      addEventLine("connected to SIMULATED controller (no hardware)", "warn");
+    } else {
+      addEventLine(`controller link: ${state.device.description || state.device.mode}`, "ok");
+    }
+  }
+
+  function handleEvent(event) {
+    const name = event.event || "event";
+    const finger = event.finger ? `S${event.finger} ` : "";
+    const message = event.message || "";
+    const text = `${finger}${name}: ${message}`.trim();
+    let level = "";
+    if (["estop", "finger_fault"].includes(name)) level = "err";
+    else if (["finger_warning", "camera_link_lost", "contact_on"].includes(name)) level = "warn";
+    else if (["camera_link_restored", "estop_cleared", "gesture_finished", "contact_off", "mode_change"].includes(name)) level = "ok";
+    addEventLine(text, level);
+    if (name === "finger_fault") toast("FINGER FAULT", text, "error", 5500);
+    if (name === "camera_link_lost") toast("CAMERA LINK LOST", message, "warn", 5000);
+    if (name === "camera_link_restored") toast("CAMERA LINK RESTORED", message, "ok");
+    if (name === "estop") toast("EMERGENCY STOP", text, "error", 5500);
+    if (name === "gesture_finished") toast("GESTURE COMPLETE", message, "ok", 2500);
+  }
+
+  async function ensureMode(mode, source = "manual") {
+    if (state.telemetry && state.telemetry.mode === mode) return true;
+    const res = await sendCommand({ command: "SET_MODE", mode, source });
+    return Boolean(res && res.ok);
+  }
+
+  async function ensureMotionMode() {
+    const mode = state.telemetry ? state.telemetry.mode : null;
+    if (mode === "MANUAL" || mode === "CALIBRATION") return true;
+    return ensureMode("MANUAL");
+  }
+
+  /* ---------------------------------------------------------------------
+   * Top-level UI
+   * ------------------------------------------------------------------- */
+  function updateTopChips() {
+    const t = state.telemetry;
+    const deviceChip = $("#chip-device");
+    const modeChip = $("#chip-mode");
+    const fwChip = $("#chip-fw");
+    const mode = t ? t.mode : "—";
+    if (deviceChip) {
+      if (!state.wsConnected) {
+        deviceChip.className = "chip danger";
+        deviceChip.querySelector("span").textContent = "Backend offline";
+      } else if (state.device && state.device.connected === false) {
+        deviceChip.className = "chip danger";
+        deviceChip.querySelector("span").textContent = "Controller offline";
+      } else if (state.sim) {
+        deviceChip.className = "chip sim";
+        deviceChip.querySelector("span").textContent = "Simulated";
+      } else {
+        deviceChip.className = "chip ok";
+        deviceChip.querySelector("span").textContent = "Hardware link";
+      }
+    }
+    if (modeChip) {
+      let cls = "chip ok";
+      if (mode === "SAFE" || !t) cls = "chip warn";
+      if (t && t.estop) cls = "chip danger";
+      modeChip.className = cls;
+      modeChip.querySelector("span").textContent = `Mode ${mode}`;
+    }
+    if (fwChip) {
+      const simulated = Boolean(t && t.simulated) || state.sim;
+      fwChip.className = "chip chip-muted";
+      fwChip.querySelector("span").textContent = simulated ? "Simulated data" : `FW ${t ? t.firmware : "—"}`;
+    }
+    const watermark = $("#sim-watermark");
+    if (watermark) watermark.classList.toggle("hidden", !(state.sim || (t && t.simulated)));
+  }
+
+  function updateGlobalUI() {
+    const t = state.telemetry || {};
+    const fingers = Array.isArray(t.fingers) ? t.fingers : [];
+    state.estop = Boolean(t.estop);
+    state.sim = Boolean(t.simulated) || Boolean(state.device && state.device.simulated);
+    updateTopChips();
+
+    const mode = t.mode || "SAFE";
+    if (state.lastMode !== mode) {
+      state.lastMode = mode;
+      $$("#mode-selector button").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+    }
+
+    const estopBtn = $("#btn-estop");
+    if (estopBtn) estopBtn.classList.toggle("latched", state.estop);
+    const clearBtn = $("#btn-clear-estop");
+    if (clearBtn) clearBtn.disabled = !state.estop;
+
+    const activeGrip = fingers.length && fingers[0].grip_profile ? String(fingers[0].grip_profile) : state.selectedGrip;
+    state.selectedGrip = activeGrip;
+    $$("#grip-segmented button").forEach((btn) => btn.classList.toggle("active", btn.dataset.grip === state.selectedGrip));
+
+    const enabled = fingers.filter((f) => f.enabled && !f.relaxed).length;
+    const contacts = fingers.filter((f) => f.contact_detected).length;
+    const faults = fingers.filter((f) => f.fault).length;
+    const summaryEnabled = $("#summary-enabled");
+    const summaryContact = $("#summary-contact");
+    const summaryFaults = $("#summary-faults");
+    if (summaryEnabled) {
+      summaryEnabled.textContent = `${enabled} / 5`;
+      summaryEnabled.className = `summary-value ${enabled === 5 ? "good" : enabled > 0 ? "warn" : ""}`;
+    }
+    if (summaryContact) {
+      summaryContact.textContent = String(contacts);
+      summaryContact.className = `summary-value ${contacts > 0 ? "warn" : ""}`;
+    }
+    if (summaryFaults) {
+      summaryFaults.textContent = String(faults);
+      summaryFaults.className = `summary-value ${faults > 0 ? "bad" : "good"}`;
+    }
+
+    const gestureState = $("#gesture-state");
+    if (gestureState) {
+      if (t.gesture_playing) {
+        gestureState.textContent = `playing ${t.active_gesture || ""}`.trim();
+        gestureState.classList.add("live");
+      } else {
+        gestureState.textContent = t.active_gesture ? `last ${t.active_gesture}` : "idle";
+        gestureState.classList.remove("live");
+      }
+    }
+    $$("#gesture-list .gesture-btn").forEach((btn) => {
+      btn.classList.toggle("active", Boolean(t.gesture_playing && t.active_gesture === btn.dataset.gesture));
+    });
+
+    const safeSelect = $("#select-safe-behavior");
+    if (safeSelect && document.activeElement !== safeSelect) {
+      safeSelect.value = t.camera_loss_behavior === "stop" ? "stop" : "hold";
+    }
+    updateBanners();
+  }
+
+  /* ---------------------------------------------------------------------
+   * Finger cards
+   * ------------------------------------------------------------------- */
+  const CARD_TEMPLATE = `
+    <div class="fc-head">
+      <div class="fc-index" data-role="index">S1</div>
+      <div class="fc-title">
+        <div class="fc-name" data-role="name">—</div>
+        <div class="fc-sub">
+          <span class="badge" data-role="state">OFFLINE</span>
+          <span class="badge" data-role="cal">UNCALIBRATED</span>
+          <span class="badge sim" data-role="sim">SIMULATED</span>
+        </div>
+      </div>
+      <label class="switch" title="Enable or disable this finger">
+        <input type="checkbox" data-role="enable" aria-label="Enable finger">
+        <span class="track"></span>
+      </label>
+    </div>
+    <div class="fc-body">
+      <div class="pos-readout">
+        <div class="pos-box target"><span class="k">CMD</span><span class="v" data-role="target">—</span></div>
+        <div class="pos-box ref"><span class="k">EST (OPEN-LOOP)</span><span class="v" data-role="ref">—</span></div>
+        <div class="pos-box"><span class="k">LIMITS</span><span class="v limits-val" data-role="limits">—</span></div>
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-label-row"><span class="limits">CMD POSITION (°)</span><span class="limits" data-role="slider-limits"></span></div>
+        <input class="pos-slider" data-role="slider" type="range" min="0" max="180" step="0.5" value="0" aria-label="Position target">
+      </div>
+      <div class="set-row">
+        <input class="num-input" data-role="num" type="number" step="0.5" inputmode="decimal" aria-label="Numeric target angle">
+        <button class="btn btn-primary" data-role="set" type="button">Set target</button>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-open" data-role="open" type="button">Open</button>
+        <button class="btn btn-close" data-role="close" type="button">Close</button>
+        <button class="btn" data-role="stop" type="button">Stop</button>
+        <button class="btn" data-role="relax" type="button">Relax</button>
+      </div>
+
+      <div class="jog-block">
+        <div class="jog-title-row">
+          <span class="jog-title">JOG · HOLD FOR CONTINUOUS</span>
+          <div class="jog-options">
+            <select data-role="jog-inc" title="Jog increment (degrees)" aria-label="Jog increment">
+              <option value="0.5">0.5°</option>
+              <option value="1" selected>1°</option>
+              <option value="2">2°</option>
+              <option value="5">5°</option>
+              <option value="10">10°</option>
+            </select>
+            <select data-role="jog-speed" title="Commanded speed for jogging (deg/s)" aria-label="Jog speed">
+              <option value="20">20°/s</option>
+              <option value="40">40°/s</option>
+              <option value="60" selected>60°/s</option>
+              <option value="80">80°/s</option>
+              <option value="100">100°/s</option>
+              <option value="120">120°/s</option>
+            </select>
+          </div>
+        </div>
+        <div class="jog-controls">
+          <button class="btn jog-btn" data-role="jog-minus" type="button">− <small>CCW</small></button>
+          <span class="jog-inc-label" data-role="inc-label">1°</span>
+          <button class="btn jog-btn" data-role="jog-plus" type="button">+ <small>CW</small></button>
+        </div>
+        <div class="slider-label-row" style="margin-top:5px"><span class="limits">SPEED LIMIT</span><span class="limits"><span data-role="speed-limit">—</span> °/s</span></div>
+      </div>
+
+      <div class="current-block">
+        <div class="current-top">
+          <div class="current-main" data-role="current">0.000<small>A</small></div>
+          <div class="current-side">lim <b data-role="limit-a">—</b> A · pk <b data-role="peak">—</b> A<br>base <b data-role="base">—</b> A · Δ <b data-role="dev">—</b> A</div>
+        </div>
+        <div class="load-meter"><span class="load-label">LOAD EST</span><div class="meter"><span class="fill" data-role="load-fill"></span></div><span class="load-label" data-role="load-pct">0%</span></div>
+        <div class="contact-row">
+          <span class="contact-pill" data-role="contact"><i class="led"></i>CONTACT</span>
+          <span class="contact-pill fault" data-role="fault-pill"><i class="led"></i>FAULT</span>
+          <span class="contact-pill" data-role="warn-pill"><i class="led"></i>OC WARN</span>
+          <span class="contact-pill cal" data-role="cal-pill"><i class="led"></i>CAL</span>
+        </div>
+      </div>
+
+      <div class="graph-wrap">
+        <div class="graph-head">
+          <span>CURRENT (A) · EST TRACE</span>
+          <span class="legend"><span class="cur"><i></i>A</span><span class="ref"><i></i>EST</span><span class="lim"><i></i>OC LIM</span></span>
+        </div>
+        <canvas class="spark" data-role="canvas"></canvas>
+      </div>
+    </div>
+    <div class="fc-error" data-role="error"></div>
+    <div class="fc-foot">
+      <div class="health" data-role="health"></div>
+      <div><span data-role="profile">—</span> · <span data-role="gripmode">normal grip</span></div>
+    </div>
+  `;
+
+  function buildFingerCards(fingers) {
+    const grid = $("#finger-grid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    state.cards.clear();
+    for (const f of fingers) {
+      const id = Number(f.id);
+      const card = document.createElement("article");
+      card.className = "finger-card disabled";
+      card.dataset.finger = String(id);
+      card.innerHTML = CARD_TEMPLATE;
+      grid.appendChild(card);
+      const refs = {};
+      $$("[data-role]", card).forEach((el) => { refs[el.dataset.role] = el; });
+      const ctx = refs.canvas.getContext("2d");
+      const cs = {
+        id,
+        el: card,
+        refs,
+        ctx,
+        dragging: false,
+        pendingPosition: null,
+        positionTimer: null,
+        jogDelay: null,
+        jogInterval: null,
+        graph: [],
+        config: { min: Number(f.min_angle ?? 0), max: Number(f.max_angle ?? 180), open: Number(f.open_angle ?? 150), closed: Number(f.closed_angle ?? 35) },
+        last: f,
+      };
+      state.cards.set(id, cs);
+      bindFingerCard(cs);
+      drawFingerGraph(cs);
+    }
+  }
+
+  function bindFingerCard(cs) {
+    const { id, refs } = cs;
+
+    refs.enable.addEventListener("change", async () => {
+      if (refs.enable.checked) {
+        if (!(await ensureMotionMode())) {
+          refs.enable.checked = false;
+          return;
+        }
+        await sendCommand({ command: "ENABLE", finger: id, source: "manual" });
+      } else {
+        await sendCommand({ command: "DISABLE", finger: id, source: "manual" });
+      }
+    });
+
+    refs.slider.addEventListener("pointerdown", () => { cs.dragging = true; });
+    refs.slider.addEventListener("input", () => {
+      const value = Number(refs.slider.value);
+      refs.target.innerHTML = `${fmt(value, 1)}<small>°</small>`;
+      refs.num.value = value.toFixed(1);
+      queuePosition(cs, value);
+    });
+    const endDrag = () => { cs.dragging = false; };
+    refs.slider.addEventListener("pointerup", endDrag);
+    refs.slider.addEventListener("pointercancel", endDrag);
+    refs.slider.addEventListener("change", () => {
+      endDrag();
+      queuePosition(cs, Number(refs.slider.value));
+    });
+
+    refs.set.addEventListener("click", () => applyNumericTarget(cs));
+    refs.num.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyNumericTarget(cs);
+      }
+    });
+
+    refs.open.addEventListener("click", async () => {
+      if (!(await ensureMotionMode())) return;
+      await sendCommand({ command: "OPEN", finger: id, source: "manual" });
+    });
+    refs.close.addEventListener("click", async () => {
+      if (!(await ensureMotionMode())) return;
+      await sendCommand({ command: "CLOSE", finger: id, source: "manual" });
+    });
+    refs.stop.addEventListener("click", () => {
+      sendCommand({ command: "STOP", finger: id, source: "manual" });
+    });
+    refs.relax.addEventListener("click", () => {
+      sendCommand({ command: "RELAX", finger: id, source: "manual" });
+    });
+
+    refs["jog-inc"].addEventListener("change", () => {
+      refs["inc-label"].textContent = `${refs["jog-inc"].value}°`;
+    });
+    refs["jog-speed"].addEventListener("change", async () => {
+      if (!(await ensureMotionMode())) return;
+      const speed = Number(refs["jog-speed"].value);
+      const res = await sendCommand({ command: "SET_SPEED", finger: id, speed, source: "manual" });
+      if (res && res.ok) {
+        addEventLine(`S${id} speed limit -> ${speed}°/s`, "ok");
+      }
+    });
+
+    bindHoldButton(refs["jog-minus"], -1, cs);
+    bindHoldButton(refs["jog-plus"], 1, cs);
+  }
+
+  function bindHoldButton(button, direction, cs) {
+    const { id, refs } = cs;
+    const stop = () => {
+      if (cs.jogDelay) { window.clearTimeout(cs.jogDelay); cs.jogDelay = null; }
+      if (cs.jogInterval) { window.clearInterval(cs.jogInterval); cs.jogInterval = null; }
+      button.classList.remove("held");
+    };
+    const sendJog = async (first) => {
+      if (!(await ensureMotionMode())) return;
+      const inc = Number(refs["jog-inc"].value) || 1;
+      // Ensure the selected jog speed is applied before the first step.
+      if (first) {
+        const speed = Number(refs["jog-speed"].value);
+        if (Number.isFinite(speed)) {
+          await sendCommand({ command: "SET_SPEED", finger: id, speed, source: "manual" }, { silent: true });
+        }
+      }
+      await sendCommand({ command: "JOG", finger: id, delta: direction * inc, source: "manual" }, { silent: !first });
+    };
+    button.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      try { button.setPointerCapture(ev.pointerId); } catch (_err) { /* ignore */ }
+      stop();
+      button.classList.add("held");
+      sendJog(true);
+      cs.jogDelay = window.setTimeout(() => {
+        cs.jogInterval = window.setInterval(() => sendJog(false), 130);
+      }, 360);
+    });
+    button.addEventListener("pointerup", stop);
+    button.addEventListener("pointercancel", stop);
+    button.addEventListener("lostpointercapture", stop);
+  }
+
+  async function applyNumericTarget(cs) {
+    const { id, refs } = cs;
+    const value = Number(refs.num.value);
+    if (!Number.isFinite(value)) {
+      toast("INVALID ANGLE", "Enter a finite angle in degrees.", "error");
+      return;
+    }
+    const min = Number(refs.slider.min);
+    const max = Number(refs.slider.max);
+    if (value < min || value > max) {
+      toast("OUT OF RANGE", `S${id} accepts ${min.toFixed(1)}° to ${max.toFixed(1)}°.`, "error");
+      return;
+    }
+    if (!(await ensureMotionMode())) return;
+    await sendCommand({ command: "SET_POSITION", finger: id, position: value, source: "manual" });
+  }
+
+  function queuePosition(cs, value) {
+    cs.pendingPosition = value;
+    if (cs.positionTimer) return;
+    cs.positionTimer = window.setTimeout(async () => {
+      cs.positionTimer = null;
+      const target = cs.pendingPosition;
+      cs.pendingPosition = null;
+      if (target == null) return;
+      if (!(await ensureMotionMode())) return;
+      await sendCommand({ command: "SET_POSITION", finger: cs.id, position: round(target, 2), source: "manual" });
+    }, 70);
+  }
+
+  function handleTelemetry(envelope) {
+    const t = envelope.data;
+    if (!t || !Array.isArray(t.fingers)) return;
+    const firstTelemetry = !state.telemetry;
+    state.telemetry = t;
+    state.health = envelope.health || null;
+    state.estop = Boolean(t.estop);
+    state.sim = Boolean(t.simulated) || Boolean(state.device && state.device.simulated);
+    if (firstTelemetry) {
+      buildFingerCards(t.fingers);
+      buildCalibrationRows();
+    }
+    updateGlobalUI();
+
+    const healthById = new Map();
+    if (state.health && Array.isArray(state.health.fingers)) {
+      for (const h of state.health.fingers) healthById.set(Number(h.id), h);
+    }
+    for (const f of t.fingers) {
+      const cs = state.cards.get(Number(f.id));
+      if (cs) updateFingerCard(cs, f, t, healthById.get(Number(f.id)));
+    }
+    updateCalibrationRows(t);
+  }
+
+  function updateFingerCard(cs, f, t, health) {
+    const { refs, el } = cs;
+    cs.last = f;
+    const min = Number(f.min_angle ?? cs.config.min);
+    const max = Number(f.max_angle ?? cs.config.max);
+    cs.config = { min, max, open: Number(f.open_angle ?? cs.config.open), closed: Number(f.closed_angle ?? cs.config.closed) };
+
+    const controllable = Boolean(f.enabled) && !f.relaxed && !f.fault;
+    el.classList.toggle("disabled", !f.enabled || f.relaxed);
+    el.classList.toggle("enabled", Boolean(f.enabled) && !f.relaxed && !f.fault);
+    el.classList.toggle("fault", Boolean(f.fault));
+    el.classList.toggle("contact", Boolean(f.contact_detected) && !f.fault);
+
+    refs.index.textContent = `S${f.id}`;
+    refs.name.textContent = f.name || FINGER_LABELS[cs.id - 1] || `Finger ${cs.id}`;
+
+    let stateText = "Holding";
+    let stateClass = "badge";
+    if (!f.available) { stateText = "Unavailable"; stateClass = "badge bad"; }
+    else if (f.fault) { stateText = "Fault"; stateClass = "badge bad"; }
+    else if (f.relaxed) { stateText = "Relaxed"; stateClass = "badge"; }
+    else if (!f.enabled) { stateText = "Disabled"; stateClass = "badge"; }
+    else if (f.moving) { stateText = "Moving"; stateClass = "badge info"; }
+    else { stateText = "Ready"; stateClass = "badge ok"; }
+    refs.state.textContent = stateText;
+    refs.state.className = stateClass;
+
+    refs.cal.textContent = f.calibrated ? "Calibrated" : "Uncalibrated";
+    refs.cal.className = `badge ${f.calibrated ? "ok" : "warn"}`;
+    refs.sim.classList.toggle("hidden", !t.simulated);
+
+    refs.enable.checked = Boolean(f.enabled) && !f.relaxed;
+    refs.enable.disabled = !f.available;
+
+    // Position: never present commanded/ref as measured feedback.
+    const target = Number(f.target_position ?? f.commanded_position ?? 0);
+    const commanded = Number(f.commanded_position ?? target);
+    refs.target.innerHTML = `${fmt(target, 1)}<small>°</small>`;
+    refs.ref.innerHTML = `${fmt(commanded, 1)}<small>°</small>`;
+    refs.limits.textContent = `${fmt(min, 0)}–${fmt(max, 0)}°`;
+    refs["slider-limits"].textContent = `${fmt(min, 1)} … ${fmt(max, 1)}°`;
+
+    refs.slider.min = String(min);
+    refs.slider.max = String(max);
+    refs.num.min = String(min);
+    refs.num.max = String(max);
+    if (!cs.dragging) {
+      const shown = clamp(target, min, max);
+      refs.slider.value = String(shown);
+      if (document.activeElement !== refs.num) refs.num.value = shown.toFixed(1);
+    }
+
+    const locked = !controllable || t.estop;
+    for (const key of ["slider", "num", "set", "open", "close", "jog-minus", "jog-plus", "jog-speed", "jog-inc"]) {
+      if (refs[key]) refs[key].disabled = locked;
+    }
+    refs.stop.disabled = !f.available;
+    refs.relax.disabled = !f.available;
+
+    // Current / load / indicators.
+    const current = Number(f.current || 0);
+    const warn = Boolean(f.overcurrent_warning);
+    const fault = Boolean(f.fault);
+    refs.current.innerHTML = `${fmt(current, 3)}<small>A</small>`;
+    refs.current.className = `current-main ${fault ? "fault" : warn ? "warn" : ""}`;
+    if (refs["limit-a"]) refs["limit-a"].textContent = fmt(f.max_current, 2);
+    refs.peak.textContent = fmt(f.peak_current, 3);
+    refs.base.textContent = fmt(f.baseline_current, 3);
+    refs.dev.textContent = `${Number(f.current_deviation || 0) >= 0 ? "+" : ""}${fmt(f.current_deviation, 3)}`;
+    const load = clamp(Number(f.load_level || 0), 0, 1);
+    refs["load-fill"].style.width = `${Math.round(load * 100)}%`;
+    refs["load-pct"].textContent = `${Math.round(load * 100)}%`;
+
+    refs.contact.classList.toggle("on", Boolean(f.contact_detected));
+    refs["fault-pill"].classList.toggle("on", fault);
+    refs["warn-pill"].classList.toggle("on", warn);
+    refs["cal-pill"].classList.toggle("on", Boolean(f.calibrated));
+
+    refs["speed-limit"].textContent = fmt(f.speed_limit, 0);
+    refs.profile.textContent = String(f.motion_profile || "—").toUpperCase();
+    refs.gripmode.textContent = `${f.grip_profile || "normal"} grip`;
+
+    // Health chips.
+    refs.health.innerHTML = "";
+    const flags = health && Array.isArray(health.flags) ? health.flags : [];
+    if (flags.length) {
+      for (const flag of flags) {
+        const chip = document.createElement("span");
+        chip.className = "health-chip";
+        chip.textContent = HEALTH_LABELS[flag] || flag;
+        chip.title = "Advisory diagnostic derived from telemetry; verify on hardware.";
+        refs.health.appendChild(chip);
+      }
+    } else {
+      const chip = document.createElement("span");
+      chip.className = "health-chip ok";
+      chip.textContent = "monitor nominal";
+      refs.health.appendChild(chip);
+    }
+
+    if (f.fault) {
+      refs.error.textContent = `OVERCURRENT FAULT on S${f.id}. Motion stopped and output held. Reset faults after the load is removed, then enable again.`;
+      refs.error.classList.add("show");
+    } else if (!f.available) {
+      refs.error.textContent = "Finger configuration is invalid or the actuator is marked unavailable. Other fingers continue to work.";
+      refs.error.classList.add("show");
+    } else {
+      refs.error.classList.remove("show");
+    }
+
+    // Append to rolling graph history.
+    cs.graph.push({
+      current,
+      baseline: Number(f.baseline_current || 0),
+      target,
+      commanded,
+      contact: Boolean(f.contact_detected),
+      warn,
+      fault,
+    });
+    while (cs.graph.length > 150) cs.graph.shift();
+    drawFingerGraph(cs);
+  }
+
+  function drawFingerGraph(cs) {
+    const { refs, ctx, graph, config } = cs;
+    const canvas = refs.canvas;
+    const cssWidth = canvas.clientWidth || 280;
+    const cssHeight = canvas.clientHeight || 48;
+    const dpr = window.devicePixelRatio || 1;
+    const pxW = Math.round(cssWidth * dpr);
+    const pxH = Math.round(cssHeight * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    // Grid
+    ctx.strokeStyle = "#e5e7eb";
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const y = Math.round((cssHeight * i) / 4) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(cssWidth, y);
+      ctx.stroke();
+    }
+    for (let i = 1; i < 5; i++) {
+      const x = Math.round((cssWidth * i) / 5) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, cssHeight);
+      ctx.stroke();
+    }
+
+    if (graph.length < 2) {
+      ctx.fillStyle = "#6b7280";
+      ctx.font = "10px ui-monospace, Consolas, monospace";
+      ctx.fillText("collecting samples…", 8, cssHeight / 2 + 4);
+      return;
+    }
+
+    const ocLimit = cs.last && Number(cs.last.max_current) > 0 ? Number(cs.last.max_current) : 0;
+    const maxCurrent = Math.max(
+      0.25,
+      ocLimit > 0 ? ocLimit * 1.12 : 0.25,
+      ...graph.map((p) => Math.max(p.current, p.baseline * 1.15))
+    );
+    const yOfCurrent = (a) => cssHeight - 5 - clamp(a / maxCurrent, 0, 1) * (cssHeight - 10);
+    const span = Math.max(1, config.max - config.min);
+    const yOfAngle = (angle) => cssHeight - 5 - clamp((angle - config.min) / span, 0, 1) * (cssHeight - 10);
+    const xOf = (i) => 2 + (i / (graph.length - 1)) * (cssWidth - 4);
+
+    // Contact bands behind the traces.
+    for (let i = 0; i < graph.length; i++) {
+      if (!graph[i].contact) continue;
+      ctx.fillStyle = "rgba(180, 83, 9, 0.11)";
+      const x = xOf(i);
+      const w = Math.max(1.5, cssWidth / (graph.length - 1));
+      ctx.fillRect(x - w / 2, 0, w, cssHeight);
+    }
+
+    // Position traces: CMD (dashed slate) and EST open-loop trajectory (solid slate).
+    ctx.save();
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = "rgba(75, 85, 99, 0.45)";
+    ctx.beginPath();
+    graph.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOfAngle(p.target);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "#4b5563";
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    graph.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOfAngle(p.commanded);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Baseline (subtle dotted amber).
+    ctx.save();
+    ctx.strokeStyle = "rgba(180, 83, 9, 0.65)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    graph.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOfCurrent(p.baseline);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Overcurrent limit threshold (dashed red line).
+    if (ocLimit > 0) {
+      const yLim = Math.round(yOfCurrent(ocLimit)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = "#b42318";
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, yLim);
+      ctx.lineTo(cssWidth, yLim);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#b42318";
+      ctx.font = "600 9px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "right";
+      const labelY = yLim > 11 ? yLim - 2 : yLim + 9;
+      ctx.fillText(`${ocLimit.toFixed(2)}A`, cssWidth - 3, labelY);
+      ctx.restore();
+    }
+
+    // Current trace with faint fill.
+    ctx.save();
+    ctx.beginPath();
+    graph.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOfCurrent(p.current);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(graph.length - 1), cssHeight - 2);
+    ctx.lineTo(xOf(0), cssHeight - 2);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(11, 92, 171, 0.08)";
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = "#0b5cab";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    graph.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOfCurrent(p.current);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    const last = graph[graph.length - 1];
+    ctx.fillStyle = last.fault ? "#b42318" : last.contact ? "#b45309" : "#0b5cab";
+    ctx.beginPath();
+    ctx.arc(xOf(graph.length - 1), yOfCurrent(last.current), 2.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /* ---------------------------------------------------------------------
+   * Global controls, modes, grip, E-stop
+   * ------------------------------------------------------------------- */
+  function bindStaticControls() {
+    $$("#mode-selector button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.mode;
+        const ok = await setMode(mode);
+        if (ok && mode === "CALIBRATION") showCalibrationPanel(true);
+        if (ok && mode === "DIGITAL_TWIN") {
+          toast("DIGITAL TWIN MODE", "Twin mode is read-only for motion. Open /twin/ to view the placeholder 3D hand.", "info", 5000);
+        }
+      });
+    });
+
+    $$("#grip-segmented button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const profile = btn.dataset.grip;
+        state.selectedGrip = profile;
+        updateGlobalUI();
+        const res = await sendCommand({ command: "SET_GRIP_PROFILE", finger: 0, profile, source: "manual" });
+        if (res && res.ok) {
+          addEventLine(`grip profile -> ${profile}`, "ok");
+          toast("GRIP PROFILE", `All fingers set to ${profile}. Thresholds and speed are scaled conservatively.`, "ok");
+        }
+      });
+    });
+
+    $("#select-safe-behavior").addEventListener("change", async (ev) => {
+      const behavior = ev.target.value;
+      const res = await sendCommand({ command: "SET_SAFE_BEHAVIOR", behavior, source: "manual" });
+      if (res && res.ok) {
+        addEventLine(`camera loss behavior -> ${behavior}`, "ok");
+        toast("SAFE BEHAVIOR", behavior === "stop" ? "On camera loss, motion will stop immediately." : "On camera loss, the last commanded position is held.", "ok");
+      }
+    });
+
+    $$("[data-global]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const action = btn.dataset.global;
+        if (action === "stop_all") {
+          await sendCommand({ command: "STOP", source: "manual" });
+        } else if (action === "reset_faults") {
+          await sendCommand({ command: "RESET_FAULT", source: "manual" });
+        } else if (action === "relax_all") {
+          await sendCommand({ command: "RELAX", source: "manual" });
+        } else if (action === "enable_all") {
+          if (!(await ensureMotionMode())) return;
+          await sendCommand({ command: "ENABLE", source: "manual" });
+        } else if (action === "open_all" || action === "close_all") {
+          if (!(await ensureMotionMode())) return;
+          await sendCommand({ command: action === "open_all" ? "OPEN" : "CLOSE", source: "manual" });
+        }
+      });
+    });
+
+    $("#btn-estop").addEventListener("click", () => {
+      sendCommand({ command: "EMERGENCY_STOP", source: "manual", reason: "dashboard emergency stop" });
+    });
+    $("#btn-clear-estop").addEventListener("click", async () => {
+      const res = await sendCommand({ command: "CLEAR_ESTOP", source: "manual" });
+      if (res && res.ok) {
+        toast("E-STOP CLEARED", "Controller remains in SAFE mode. Select a mode, then enable fingers.", "ok", 5000);
+        addEventLine("emergency stop cleared; select a mode and enable fingers", "ok");
+      }
+    });
+
+    $$("[data-drawer-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        setDrawerTab(tabBtn.dataset.drawerTab);
+      });
+    });
+
+    $("#btn-calibration").addEventListener("click", () => {
+      showCalibrationPanel(!state.calibrationVisible);
+    });
+    $("#btn-close-calibration").addEventListener("click", () => {
+      showCalibrationPanel(false);
+    });
+
+    $("#btn-save-pose").addEventListener("click", savePoseFromUI);
+    $("#pose-name").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        savePoseFromUI();
+      }
+    });
+    $("#btn-clear-log").addEventListener("click", () => {
+      const feed = $("#event-feed");
+      if (feed) feed.innerHTML = "";
+    });
+
+    window.addEventListener("resize", () => {
+      for (const cs of state.cards.values()) drawFingerGraph(cs);
+    });
+  }
+
+  async function setMode(mode) {
+    const res = await sendCommand({ command: "SET_MODE", mode, source: "manual" });
+    if (res && res.ok) {
+      addEventLine(`mode -> ${mode}`, "ok");
+      if (state.telemetry) {
+        // Optimistic chip update; telemetry confirms within ~100 ms.
+        $("#chip-mode").querySelector("span").textContent = `Mode ${mode}`;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /* ---------------------------------------------------------------------
+   * Gestures and saved poses
+   * ------------------------------------------------------------------- */
+  async function refreshGestures() {
+    const res = await sendCommand({ command: "LIST_GESTURES" }, { silent: true });
+    let list = [];
+    if (res && Array.isArray(res.gestures)) {
+      list = res.gestures;
+    } else if (state.config && state.config.gestures && state.config.gestures.gestures) {
+      const builtin = state.config.gestures.gestures;
+      list = Object.entries(builtin).map(([name, g]) => ({
+        name,
+        builtin: true,
+        fractions: (g.keyframes && g.keyframes[0] && g.keyframes[0].fractions) || [0, 0, 0, 0, 0],
+      }));
+    }
+    state.gestures = list;
+    renderGestureList();
+  }
+
+  function renderGestureList() {
+    const container = $("#gesture-list");
+    if (!container) return;
+    container.innerHTML = "";
+    if (!state.gestures.length) {
+      container.innerHTML = '<div class="empty-note">No gestures reported by controller.</div>';
+      return;
+    }
+    for (const g of state.gestures) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `gesture-btn ${g.builtin ? "" : "custom"}`.trim();
+      btn.dataset.gesture = g.name;
+      const name = document.createElement("span");
+      name.className = "g-name";
+      name.textContent = String(g.name).replace(/_/g, " ");
+      const tag = document.createElement("span");
+      tag.className = "g-tag";
+      tag.textContent = g.builtin ? "built-in" : "custom pose";
+      btn.append(name, tag);
+      btn.title = g.fractions ? `fractions: [${g.fractions.map((v) => Number(v).toFixed(2)).join(", ")}]` : "Play gesture";
+      btn.addEventListener("click", async () => {
+        if (!(await ensureMode("GESTURE"))) return;
+        const res = await sendCommand({ command: "PLAY_GESTURE", name: g.name, source: "gesture" });
+        if (res && res.ok) addEventLine(`gesture "${g.name}" started`, "ok");
+      });
+      container.appendChild(btn);
+    }
+  }
+
+  function renderPoseList() {
+    const container = $("#pose-list");
+    if (!container) return;
+    container.innerHTML = "";
+    if (!state.poses.length) {
+      container.innerHTML = '<div class="empty-note">No saved poses yet.</div>';
+      return;
+    }
+    for (const pose of state.poses) {
+      const item = document.createElement("div");
+      item.className = "pose-item";
+      const info = document.createElement("div");
+      const name = document.createElement("span");
+      name.className = "pose-name";
+      name.textContent = pose.name;
+      const meta = document.createElement("span");
+      meta.className = "pose-meta";
+      const angles = Array.isArray(pose.angles) ? pose.angles.map((a) => Number(a).toFixed(0)).join("/") : "";
+      const when = pose.saved_at ? String(pose.saved_at).replace("T", " ").slice(0, 16) : "";
+      meta.textContent = `${angles}° · ${when}`;
+      meta.title = `angles: [${(pose.angles || []).join(", ")}]`;
+      info.append(name, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "pose-actions";
+      const load = document.createElement("button");
+      load.type = "button";
+      load.className = "btn btn-primary";
+      load.textContent = "Load";
+      load.addEventListener("click", () => loadSavedPose(pose.name));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-danger";
+      del.textContent = "Del";
+      del.addEventListener("click", () => deleteSavedPose(pose.name));
+      actions.append(load, del);
+      item.append(info, actions);
+      container.appendChild(item);
+    }
+  }
+
+  async function savePoseFromUI() {
+    const input = $("#pose-name");
+    const name = (input.value || "").trim();
+    if (!SAFE_NAME_RE.test(name)) {
+      toast("INVALID POSE NAME", "Use 1–23 characters: letters, digits, underscore or hyphen.", "error");
+      return;
+    }
+    if (BUILTIN_NAMES.has(name)) {
+      toast("RESERVED NAME", "Built-in gesture names cannot be overwritten.", "error");
+      return;
+    }
+    const t = state.telemetry;
+    if (!t || !Array.isArray(t.fingers) || t.fingers.length !== 5) {
+      toast("NO TELEMETRY", "Wait for controller telemetry before saving a pose.", "error");
+      return;
+    }
+    const angles = t.fingers.map((f) => round(Number(f.target_position ?? f.commanded_position ?? 0), 3));
+    const fractions = t.fingers.map((f) => {
+      const span = Number(f.closed_angle) - Number(f.open_angle);
+      return Math.abs(span) > 1e-9 ? clamp((Number(f.target_position) - Number(f.open_angle)) / span, 0, 1) : 0;
+    });
+    try {
+      const res = await fetch("/api/poses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, angles, fractions }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        toast("POSE NOT SAVED", body.detail || `HTTP ${res.status}`, "error");
+        return;
+      }
+      state.poses = state.poses.filter((p) => p.name !== name);
+      state.poses.push(body.pose);
+      state.poses.sort((a, b) => a.name.localeCompare(b.name));
+      renderPoseList();
+      // Also store in the controller's gesture table for GESTURE-mode replay.
+      const fw = await sendCommand({ command: "SAVE_POSE", name, source: "manual" }, { silent: true });
+      if (fw && fw.ok) {
+        toast("POSE SAVED", `"${name}" saved in backend storage and controller gesture table.`, "ok");
+        refreshGestures();
+      } else {
+        toast("POSE SAVED", `"${name}" saved in backend storage. Controller gesture table did not accept it: ${fw ? fw.code : "unknown"}.`, "warn", 5500);
+      }
+      addEventLine(`pose "${name}" saved [${angles.map((a) => a.toFixed(1)).join(", ")}]`, "ok");
+      input.value = "";
+    } catch (err) {
+      toast("POSE NOT SAVED", `Backend request failed: ${err}`, "error");
+    }
+  }
+
+  async function loadSavedPose(name) {
+    const pose = state.poses.find((p) => p.name === name);
+    if (!pose || !Array.isArray(pose.angles) || pose.angles.length !== 5) {
+      toast("POSE MISSING", "Saved pose data is unavailable.", "error");
+      return;
+    }
+    if (!(await ensureMode("MANUAL"))) return;
+    const res = await sendCommand({ command: "SET_POSITIONS", positions: pose.angles, source: "manual" });
+    if (res && res.ok) {
+      addEventLine(`saved pose "${name}" loaded`, "ok");
+      toast("POSE LOADED", `Moving to saved pose "${name}".`, "ok");
+    }
+  }
+
+  async function deleteSavedPose(name) {
+    try {
+      const res = await fetch(`/api/poses/${encodeURIComponent(name)}`, { method: "DELETE" });
+      if (!res.ok) {
+        toast("DELETE FAILED", `HTTP ${res.status}`, "error");
+        return;
+      }
+      state.poses = state.poses.filter((p) => p.name !== name);
+      renderPoseList();
+      await sendCommand({ command: "DELETE_POSE", name, source: "manual" }, { silent: true });
+      refreshGestures();
+      addEventLine(`saved pose "${name}" deleted`, "ok");
+    } catch (err) {
+      toast("DELETE FAILED", String(err), "error");
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+   * Calibration rows
+   * ------------------------------------------------------------------- */
+  function setDrawerTab(tabName) {
+    state.activeDrawerTab = tabName;
+    $$("[data-drawer-tab]").forEach((btn) => {
+      const active = btn.dataset.drawerTab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $$("[data-drawer-panel]").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.drawerPanel === tabName);
+    });
+    state.calibrationVisible = tabName === "calibration";
+    const calBtn = $("#btn-calibration");
+    if (calBtn) calBtn.textContent = state.calibrationVisible ? "Hide calibration" : "Calibration";
+  }
+
+  function showCalibrationPanel(visible) {
+    state.calibrationVisible = Boolean(visible);
+    if (state.calibrationVisible) {
+      setDrawerTab("calibration");
+      if (state.telemetry && state.telemetry.mode !== "CALIBRATION") {
+        setMode("CALIBRATION").then((ok) => {
+          if (ok) addEventLine("calibration mode: move a finger to each limit, then capture open/closed", "warn");
+        });
+      }
+    } else {
+      setDrawerTab("gestures");
+      if (state.telemetry && state.telemetry.mode === "CALIBRATION") {
+        setMode("MANUAL");
+      }
+    }
+  }
+
+  function buildCalibrationRows() {
+    const container = $("#calibration-rows");
+    if (!container) return;
+    const fingers = state.telemetry && state.telemetry.fingers && state.telemetry.fingers.length === 5
+      ? state.telemetry.fingers
+      : (state.config && state.config.robot && state.config.robot.fingers) || [];
+    if (!fingers.length) return;
+    // Avoid rebuilding if already built for five fingers.
+    if (state.calibrationRows.size === 5) return;
+    container.innerHTML = "";
+    state.calibrationRows.clear();
+    for (const f of fingers) {
+      const id = Number(f.id);
+      const row = document.createElement("div");
+      row.className = "cal-row";
+      row.dataset.finger = String(id);
+      const min = Number(f.min_angle ?? 0);
+      const max = Number(f.max_angle ?? 180);
+      row.innerHTML = `
+        <div class="cal-row-head">
+          <span class="cal-row-name">S${id} · ${escapeHtml(f.name || FINGER_LABELS[id - 1] || "Finger")}</span>
+          <span class="cal-row-status" data-role="cal-status">loading…</span>
+        </div>
+        <div class="cal-buttons">
+          <button class="btn btn-open" type="button" data-cal="set_open" title="Capture the current trajectory reference as the OPEN position">Set open here</button>
+          <button class="btn btn-close" type="button" data-cal="set_closed" title="Capture the current trajectory reference as the CLOSED position">Set closed here</button>
+          <button class="btn" type="button" data-cal="set_current_baseline" title="Record present filtered current as the idle baseline (finger must be still)">Baseline</button>
+        </div>
+        <div class="cal-limits">
+          <input class="num-input" type="number" step="0.5" data-role="cal-min" value="${min.toFixed(1)}" aria-label="Minimum safe angle">
+          <input class="num-input" type="number" step="0.5" data-role="cal-max" value="${max.toFixed(1)}" aria-label="Maximum safe angle">
+          <button class="btn" type="button" data-cal="set_limits">Apply limits</button>
+        </div>
+      `;
+      container.appendChild(row);
+      const refs = {};
+      $$("[data-role]", row).forEach((el) => { refs[el.dataset.role] = el; });
+      refs.buttons = $$("[data-cal]", row);
+      state.calibrationRows.set(id, { row, refs, lastFocus: null });
+      for (const btn of refs.buttons) {
+        btn.addEventListener("click", async () => {
+          if (!(await ensureMode("CALIBRATION"))) return;
+          const action = btn.dataset.cal;
+          const message = { command: "CALIBRATE", action, finger: id, source: "manual" };
+          if (action === "set_limits") {
+            const lo = Number(refs["cal-min"].value);
+            const hi = Number(refs["cal-max"].value);
+            if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+              toast("INVALID LIMITS", "Minimum and maximum must be finite numbers.", "error");
+              return;
+            }
+            message.min = lo;
+            message.max = hi;
+          }
+          const res = await sendCommand(message);
+          if (res && res.ok) {
+            const label = btn.textContent.trim();
+            addEventLine(`S${id} calibration: ${label}`, "ok");
+            toast("CALIBRATION UPDATED", `S${id}: ${label} accepted.`, "ok");
+          }
+        });
+      }
+    }
+  }
+
+  function updateCalibrationRows(t) {
+    if (!t || !Array.isArray(t.fingers)) return;
+    for (const f of t.fingers) {
+      const row = state.calibrationRows.get(Number(f.id));
+      if (!row) continue;
+      const calibrated = Boolean(f.calibrated);
+      const status = row.refs["cal-status"];
+      status.textContent = `${calibrated ? "CALIBRATED" : "UNCALIBRATED"} · open ${fmt(f.open_angle, 1)}° / closed ${fmt(f.closed_angle, 1)}°`;
+      status.className = `cal-row-status ${calibrated ? "ok" : ""}`;
+      if (document.activeElement !== row.refs["cal-min"]) row.refs["cal-min"].value = fmt(f.min_angle, 1);
+      if (document.activeElement !== row.refs["cal-max"]) row.refs["cal-max"].value = fmt(f.max_angle, 1);
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+   * Boot
+   * ------------------------------------------------------------------- */
+  function boot() {
+    bindStaticControls();
+    connect();
+    addEventLine("dashboard UI ready; waiting for backend", "");
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

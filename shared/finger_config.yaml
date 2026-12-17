@@ -1,0 +1,150 @@
+# Shared semantic robot-finger description for the simulator, dashboard,
+# vision mapper and digital-twin defaults.
+#
+# The firmware copies in firmware/src/config/finger_*.h are authoritative for
+# real hardware. Keep this file in sync when you calibrate the hand.
+#
+# ALL MECHANICAL VALUES BELOW ARE PLACEHOLDERS. The CAD image supplied with the
+# project has no dimensions or joint limits. Calibrate on the real assembly.
+version: 1
+firmware_version: "1.0.0"
+fingers:
+  - id: 1
+    name: Thumb
+    servo_net: Servo_1
+    current_net: CS_1
+    input_net: I1
+    servo_gpio: 9
+    current_gpio: 3
+    input_gpio: 8
+    min_angle: 15.0
+    max_angle: 165.0
+    open_angle: 150.0
+    closed_angle: 35.0
+    max_speed: 120.0
+    max_accel: 360.0
+    max_jerk: 1800.0
+    default_speed: 70.0
+    default_accel: 220.0
+    default_jerk: 1000.0
+    default_profile: trapezoid
+    warn_current_a: 0.50
+    max_current_a: 0.70
+    contact_delta_a: 0.040
+    idle_baseline_a: 0.060
+  - id: 2
+    name: Index
+    servo_net: Servo_2
+    current_net: CS_2
+    input_net: I2
+    servo_gpio: 15
+    current_gpio: 4
+    input_gpio: 6
+    min_angle: 10.0
+    max_angle: 170.0
+    open_angle: 160.0
+    closed_angle: 25.0
+    max_speed: 140.0
+    max_accel: 420.0
+    max_jerk: 2200.0
+    default_speed: 80.0
+    default_accel: 260.0
+    default_jerk: 1200.0
+    default_profile: trapezoid
+    warn_current_a: 0.50
+    max_current_a: 0.70
+    contact_delta_a: 0.035
+    idle_baseline_a: 0.060
+  - id: 3
+    name: Middle
+    servo_net: Servo_3
+    current_net: CS_3
+    input_net: I3
+    servo_gpio: 16
+    current_gpio: 5
+    input_gpio: 17
+    min_angle: 10.0
+    max_angle: 170.0
+    open_angle: 160.0
+    closed_angle: 20.0
+    max_speed: 140.0
+    max_accel: 420.0
+    max_jerk: 2200.0
+    default_speed: 80.0
+    default_accel: 260.0
+    default_jerk: 1200.0
+    default_profile: trapezoid
+    warn_current_a: 0.50
+    max_current_a: 0.70
+    contact_delta_a: 0.035
+    idle_baseline_a: 0.060
+  - id: 4
+    name: Ring
+    servo_net: Servo_4
+    current_net: CS_4
+    input_net: I4
+    servo_gpio: 0
+    current_gpio: 2
+    input_gpio: 18
+    min_angle: 15.0
+    max_angle: 170.0
+    open_angle: 155.0
+    closed_angle: 30.0
+    max_speed: 130.0
+    max_accel: 400.0
+    max_jerk: 2000.0
+    default_speed: 75.0
+    default_accel: 240.0
+    default_jerk: 1100.0
+    default_profile: trapezoid
+    warn_current_a: 0.45
+    max_current_a: 0.65
+    contact_delta_a: 0.035
+    idle_baseline_a: 0.055
+  - id: 5
+    name: Little
+    servo_net: Servo_5
+    current_net: CS_5
+    input_net: I5
+    servo_gpio: 7
+    current_gpio: 1
+    input_gpio: 14
+    min_angle: 20.0
+    max_angle: 165.0
+    open_angle: 150.0
+    closed_angle: 35.0
+    max_speed: 120.0
+    max_accel: 380.0
+    max_jerk: 1900.0
+    default_speed: 70.0
+    default_accel: 220.0
+    default_jerk: 1000.0
+    default_profile: trapezoid
+    warn_current_a: 0.40
+    max_current_a: 0.60
+    contact_delta_a: 0.030
+    idle_baseline_a: 0.050
+
+hardware:
+  mcu: "Espressif ESP32-C6 (ESP32-C6-MINI-1-N4)"
+  board: "PCB Cupid Glyph C6 (GD002)"
+  adc_resolution_bits: 12
+  adc_attenuation_db: 6.0
+  adc_full_scale_volts_nominal: 1.9
+  shunt_bank_ohms: 0.5658312356353288
+  cs_series_ohms: 1000.0
+  current_voltage_gain: 1.0
+  current_voltage_offset_volts: 0.0
+
+# Grip profiles scale only protection thresholds and motion limits. They are
+# not force/torque commands. Values must not exceed the base configured limits.
+grip_profiles:
+  gentle:
+    speed_scale: 0.50
+    current_limit_scale: 0.60
+  normal:
+    speed_scale: 0.80
+    current_limit_scale: 0.80
+  firm:
+    speed_scale: 1.00
+    current_limit_scale: 0.95
