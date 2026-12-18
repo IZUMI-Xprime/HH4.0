@@ -16,11 +16,12 @@ End-to-end **ESP32-C6 firmware**, **3D computer-vision hand tracker**, **FastAPI
 
 ## Current Project Status
 
-- **Hardware verified (`COM8`, `simulated: false`):** Compiled, flashed via PlatformIO (`esptool`), and verified live serial telemetry, `HWCDC` USB communication, `ADC_6db` eFuse current-sense reads (`analogReadMilliVolts`), mode arbitration, `0°–180°` travel limits across all 5 channels, and live **Servo 1** actuation (`0.0°`).
-- **Vision verified (live PC webcam + synthetic):** Real built-in webcam (`USB2.0 HD UVC WebCam`) running **MediaPipe Hand Landmarker** 21-point 3D hand + wrist tracking, fingertip (`T, I, M, R, L`) & `POINTING` ray overlay, mode-gated capture (`CAMERA` mode only), and OpenCV contour fallback (`OpenCVHandDetector`).
-- **Dashboard workbench verified:** Plain light laboratory UI (`#f2f4f6` / `#ffffff`, `tabular-nums` monospace telemetry), desktop zero-scroll `100vh` fit (`>= 1081px`), live sparklines, calibration/pose/gesture tools, and an auto-expanding **Camera View** visible exclusively in `CAMERA` mode.
-- **Automated tests:** `12,801 / 12,801` firmware C++ host checks passed (`tests/firmware/run_firmware_tests.sh`) and `51 passed` across `tests/vision`, `tests/protocol`, `tests/simulation`, and `tests/digital_twin`.
-- **Remaining bench/field tasks:** Full multi-finger mechanical open/closed angle & idle-current bench calibration on fingers `2..5`, 5 V servo power supply thermal/load test, replacing the placeholder URDF with the CAD URDF, and running the ROS 2 `modular_hand_bridge` launch on a ROS 2 machine.
+- **Hardware verified (`COM8`, `simulated: false`):** Compiled, flashed via PlatformIO (`esptool`), and verified live serial telemetry, `HWCDC` USB communication, `ADC_6db` eFuse current-sense reads (`analogReadMilliVolts`), mode arbitration, `0°–180°` travel limits across all 5 channels, active-LOW `I1..I5` limit switches + `auto`/`manual` finger selection, and live **Servo 1** actuation (`0.0°`).
+- **Vision verified (live PC webcam + auto-managed):** Real built-in webcam (`USB2.0 HD UVC WebCam`) running **MediaPipe Hand Landmarker** 21-point 3D hand + wrist tracking, fingertip (`T, I, M, R, L`) & `POINTING` ray overlay, mode-gated capture (`CAMERA` mode only, auto-launched & watchdog-managed by backend unless `--no-vision` is passed), and OpenCV contour fallback (`OpenCVHandDetector`).
+- **Dashboard workbench (`?v=15`) & live link switching:** Plain light laboratory UI (`#f2f4f6` / `#ffffff`, `tabular-nums` monospace telemetry), stationary top **Connection** bar to switch live between **Simulate**, **Serial** (COM scan + baud), and **Wi-Fi** (`IP` + TCP port) without restarting the server, desktop zero-scroll `100vh` fit (`>= 1081px`), live sparklines, `Avoiding` collision badges, and an auto-expanding **Camera View** exclusive to `CAMERA` mode.
+- **Digital Twin CAD URDF & 3D collision avoidance:** Imported CAD URDF (`digital_twin/robot_description/imported/active.urdf`, sourced from `hand_urdf.urdf` with `21` links, `21` binary `.stl` meshes, `15` coupled movable joints in `index, thumb, middle, ring, little` order), live `/twin/` Three.js viewer + URDF/mesh importer (`digital_twin/urdf_importer.py`), and real-time 3D cooperative finger collision avoidance (`digital_twin/collision.py`, `1.5 mm` minimum surface clearance).
+- **Automated tests:** `12,837 / 12,837` firmware C++ host checks passed (`tests/firmware/run_firmware_tests.sh`) and `59 passed` across `tests/vision`, `tests/protocol`, `tests/simulation`, and `tests/digital_twin`.
+- **Remaining bench/field tasks:** Full multi-finger mechanical open/closed angle & idle-current bench calibration on fingers `2..5`, 5 V servo power supply thermal/load test, and running the ROS 2 `modular_hand_bridge` launch on a ROS 2 machine.
 
 ---
 
@@ -33,7 +34,7 @@ vision/              21-landmark 3D OpenCV + MediaPipe hand tracker -> /ws/visio
 dashboard/
   backend/           FastAPI server, Serial/TCP/Simulator link owner, REST + WS + session logs
   frontend/          Dependency-free HTML/CSS/JS workbench UI + Camera View
-digital_twin/        ROS 2 bridge (modular_hand_bridge), joint_mapping.yaml, URDF, Three.js /twin/
+digital_twin/        ROS 2 bridge, CAD/imported URDF (`hand_urdf/`, `imported/`), `urdf_importer.py`, `collision.py`, `/twin/`
 shared/              Authoritative YAML finger config, builtin_gestures.yaml, protocol.md
 docs/                Hardware mapping, architecture, calibration, troubleshooting
 scripts/             Bash launch/test helpers (run_backend.sh, run_vision.sh, run_tests.sh)
@@ -59,37 +60,38 @@ python -m pip install -r vision/requirements.txt
 # Optional: build & flash firmware to ESP32-C6 on COM8 (use your board's COM port)
 python -m platformio run -d firmware -t upload --upload-port COM8
 
-# Terminal 1: Start dashboard backend connected over USB CDC serial
-python dashboard/backend/main.py --mode serial --serial COM8 --baud 115200
+# Start dashboard backend (defaults to simulate; use Connection bar in UI to switch to Serial or Wi-Fi)
+# Also auto-launches the laptop webcam tracker (pass --no-vision to launch vision manually)
+python dashboard/backend/main.py --mode simulate
 
-# Terminal 2: Start 3D CV hand tracker (camera stays OFF until you select CAMERA mode)
+# Or start directly connected to ESP32-C6 over USB CDC serial or Wi-Fi TCP:
+python dashboard/backend/main.py --mode serial --serial COM8 --baud 115200
+python dashboard/backend/main.py --mode tcp --tcp-host 192.168.4.50 --tcp-port 8765
+
+# Optional: run CV hand tracker standalone (--no-vision on backend if launching separately)
 python -u vision/main.py --start-tracking
 ```
 
-Open **`http://127.0.0.1:8000/`**:
-1. Controller boots safely in **`SAFE`** mode (no PWM until enabled).
-2. Click **Manual** (or **Camera**), then click **Enable** to attach servo outputs.
-3. In **Camera** mode, the built-in PC webcam powers ON, the OpenCV preview and dashboard **Camera View** expand cleanly with fingertip + `POINTING` overlays, and switching away from **Camera** immediately turns the webcam and Camera View OFF.
+Open **`http://127.0.0.1:8000/`** (and **`http://127.0.0.1:8000/twin/`** for the 3D twin):
+1. Use the top **Connection** bar to choose **Simulate**, **Serial** (`Port` scan + baud), or **Wi-Fi** (`Wi-Fi IP` + TCP `Port`) at runtime.
+2. Controller boots safely in **`SAFE`** mode (no PWM until enabled).
+3. Click **Manual** (or **Camera**), then click **Enable** to attach servo outputs.
+4. In **Camera** mode, the built-in PC webcam powers ON automatically, the dashboard **Camera View** expands cleanly with fingertip + `POINTING` overlays, and switching away from **Camera** immediately turns the webcam and Camera View OFF.
 
-### 3. Run in Simulation Mode (No Hardware Needed)
+### 3. Run Simulation / Synthetic Tests (No Hardware Needed)
 
 ```bash
-# Terminal 1: Simulator backend (telemetry clearly marked simulated: true)
-python dashboard/backend/main.py --mode simulate
+# Simulator backend (telemetry clearly marked simulated: true)
+python dashboard/backend/main.py --mode simulate --no-vision
 
-# Optional Terminal 2: Synthetic 21-landmark 3D hand smoke test
+# Optional: synthetic 21-landmark 3D hand smoke test
 python vision/main.py --source synthetic --start-tracking --no-display --max-frames 150
 ```
 
 Helper scripts:
 - `bash scripts/run_backend.sh` — starts simulation backend on `127.0.0.1:8000`
-- `bash scripts/run_vision.sh --start-tracking` — starts vision pipeline
+- `bash scripts/run_vision.sh --start-tracking` — starts standalone vision pipeline
 - `bash scripts/run_tests.sh` — runs all 4 pytest suites + C++ firmware host harness
-
-Wi-Fi TCP mode (if `firmware/src/secrets.h` configures Wi-Fi):
-```bash
-python dashboard/backend/main.py --mode tcp --tcp-host 192.168.4.50 --tcp-port 8765
-```
 
 ---
 
@@ -104,17 +106,18 @@ python dashboard/backend/main.py --mode tcp --tcp-host 192.168.4.50 --tcp-port 8
 | **Pin Constraints** | No I2C (`GPIO4/5` are `CS_2/3`); no UART0 (`GPIO16/17` are `Servo_3/I3`); centralized in `firmware/src/hardware_config.h` with compile-time `static_assert` |
 | **Safety & Priority** | `E-STOP` > hardware overcurrent fault (per-finger isolation, holds attached without raising effort) > `manual` > `camera` > `gesture`; `750 ms` firmware camera watchdog (`hold` or `stop`) |
 | **Computer Vision** | 21-point 3D landmarks (`hand_world_landmarks`), palm-frame pitch/roll/yaw & invariant `acos(\|Z.z\|)` tilt check, `OpenCVHandDetector` fallback, fingertip & `POINTING` overlay, `only_in_camera_mode: true` |
-| **Dashboard API** | `/ws/dashboard`, `/ws/vision` (`source=camera` enforced, preview JPEG relay), `/ws/twin` (read-only), `/api/telemetry`, `/api/command`, `/api/poses`, `/api/vision/status`, `/api/vision/frame`, `/api/vision/stream`, `/twin/` |
+| **Dashboard API** | `/ws/dashboard`, `/ws/vision` (`source=camera`, preview relay + `PING` keepalive), `/ws/twin` (read-only), `/api/device`, `/api/device/connect`, `/api/telemetry`, `/api/command`, `/api/poses`, `/api/vision/*`, `/api/twin/*`, `/twin/` |
+| **Digital Twin** | CAD URDF (`hand_urdf.urdf` / `imported/active.urdf`, `21` STL meshes, `index, thumb, middle, ring, little` chain order), capsule-based 3D cooperative collision avoidance (`1.5 mm` clearance), browser URDF importer |
 
 ---
 
 ## Automated Tests
 
 ```bash
-# Python suites (51 tests)
+# Python suites (59 tests)
 python -m pytest tests/vision tests/protocol tests/simulation tests/digital_twin -q
 
-# Host C++ firmware harness (12,801 assertions)
+# Host C++ firmware harness (12,837 assertions)
 bash tests/firmware/run_firmware_tests.sh
 ```
 

@@ -2,8 +2,9 @@
 
 **Project:** Modular Five-Finger Robotic Hand Platform (`HH 4.0`)  
 **Repository Root:** `E:\HH 4.0` (`origin`: `https://github.com/IZUMI-Xprime/HH4.0.git`)  
-**Date:** December 17, 2026  
-**Controller Target:** PCB Cupid Glyph C6 (`GD002-Glyph-C6` / `ESP32-C6-MINI-1-N4`, verified live on `COM8`)
+**Date:** December 18, 2026  
+**Controller Target:** PCB Cupid Glyph C6 (`GD002-Glyph-C6` / `ESP32-C6-MINI-1-N4`, verified live on `COM8`)  
+**Recent Commits:** `0434576` (limit switches, URDF importer, CV mapping), `8f31cea` (CAD URDF, cooperative 3D collision avoidance, laptop webcam auto-tracking, dashboard Serial/Wi-Fi link switching)
 
 This document captures the full architecture, hardware bring-up, firmware, 3D vision pipeline, FastAPI backend, workbench UI, digital twin, tests, and remaining physical-bench items for handing over the project.
 
@@ -13,13 +14,13 @@ This document captures the full architecture, hardware bring-up, firmware, 3D vi
 
 | Area | Status | Notes |
 |---|---|---|
-| **Firmware (`firmware/`)** | **Verified on Hardware** | Built cleanly with PlatformIO (`RAM: 19.3%`, `Flash: 79.7%`), flashed to ESP32-C6 on `COM8`, tested with real Servo 1 (`0.0°` actuation), all 5 finger limits set to `0.0° – 180.0°`. |
-| **Host Firmware C++ Suite** | **Verified** | `tests/firmware/run_firmware_tests.sh` compiled cleanly (`-std=c++17 -Wall -Wextra -Werror`) and passed **12,801 / 12,801 checks**. |
-| **Computer Vision (`vision/`)** | **Verified on PC Webcam** | Live `USB2.0 HD UVC WebCam` + MediaPipe 21-point 3D tracking + wrist frame (`pitch`/`roll`/`yaw`), `OpenCVHandDetector` fallback, fingertip/`POINTING` overlay, and `CAMERA`-mode-only webcam gating verified. |
-| **Dashboard Backend & Simulator** | **Verified** | Single-owner serial (`COM8`), TCP, and protocol-compatible simulator (`simulated: true`); includes `/api/vision/status`, `/api/vision/frame`, `/api/vision/stream`, and synchronous mode-gating. |
-| **Dashboard Frontend** | **Verified (HTTP / Assets)** | Plain light laboratory workbench UI (`?v=13`), `100vh` desktop zero-scroll layout (`1280x720`, `1366x768`, `1440x900`), mode-exclusive expanded **Camera View** constraining motor cards in `CAMERA` mode. |
-| **Python Automated Tests** | **Verified** | `python -m pytest tests/vision tests/protocol tests/simulation tests/digital_twin -q` → **51 passed**. |
-| **Digital Twin (`digital_twin/`)** | **Unit-tested** | `joint_mapper.py`, placeholder URDF checks, and `/twin/` Three.js feed verified; ROS 2 / `rviz2` not installed on this Windows machine. |
+| **Firmware (`firmware/`)** | **Verified on Hardware** | Built cleanly with PlatformIO (`RAM: 19.3%`, `Flash: 79.7%`), flashed to ESP32-C6 on `COM8`, tested with real Servo 1 (`0.0°` actuation), `0.0° – 180.0°` travel limits, active-LOW `I1..I5` limit switches, and `auto`/`manual` finger selection (`SET_FINGER_MODE`, `RESCAN_FINGERS`, `SET_FINGER_SELECTION`). |
+| **Host Firmware C++ Suite** | **Verified** | `tests/firmware/run_firmware_tests.sh` compiled cleanly (`-std=c++17 -Wall -Wextra -Werror`) and passed **12,837 / 12,837 checks**. |
+| **Computer Vision (`vision/`)** | **Verified on PC Webcam** | Auto-managed laptop webcam (`USB2.0 HD UVC WebCam` + MediaPipe 21-point 3D tracking + wrist frame), `OpenCVHandDetector` fallback, `CAMERA`-mode-only gating, periodic `PING` keepalives (`heartbeat_s`), and `vision_frame` freshness keepalive. |
+| **Dashboard Backend & Simulator** | **Verified** | Runtime link switching (`DeviceManager.switch_connection`, `GET /api/device`, `POST /api/device/connect` for `simulate` / `serial` / `tcp` + COM scan), auto-managed vision subprocess (`--managed`), URDF import/reset APIs (`/api/twin/urdf`, `/api/twin/import`, `/api/twin/reset`), and simulator 3D collision avoidance. |
+| **Dashboard Frontend** | **Verified in Browser** | Plain light laboratory workbench UI (`?v=15`), stationary top **Connection** bar (`Simulate` / `Serial` / `Wi-Fi` + IP & COM port), `Avoiding` finger badges, `LAPTOP CAM LIVE` badge, `ensureEnableMode()` CAMERA preservation, and auto-expanding **Camera View**. |
+| **Python Automated Tests** | **Verified** | `python -m pytest tests/vision tests/protocol tests/simulation tests/digital_twin -q` → **59 passed**. |
+| **Digital Twin (`digital_twin/`)** | **Verified in Browser + Unit Tests** | Active imported CAD hand URDF (`hand_urdf.urdf` / `imported/active.urdf`, `21` links, `21` binary `.stl` meshes, `15` movable joints mapped as `index, thumb, middle, ring, little`), `/twin/` Three.js mesh viewer + `AVOIDING (1.5 mm)` clearance HUD, `urdf_importer.py`, and `FingerCollisionAvoidance` (`collision.py`). ROS 2 / `rviz2` not installed on this Windows machine. |
 
 ---
 
@@ -56,12 +57,18 @@ E:\HH 4.0\
 │   └── main.py                VisionApp loop, mode-gating, OpenCV window, native-resolution preview stream
 ├── dashboard/
 │   ├── backend/
-│   │   ├── main.py            FastAPI server, /ws/dashboard, /ws/vision, /ws/twin, REST & /api/vision/*
-│   │   ├── device.py          Single owner of serial/TCP/simulator connection + immediate mode cache update
-│   │   ├── sim_hand.py        Protocol-compatible deterministic software simulator (`simulated: true`)
+│   │   ├── main.py            FastAPI server, /ws/*, /api/device*, /api/twin/*, /api/vision/*, managed vision
+│   │   ├── device.py          Runtime serial/TCP/simulator link switcher (switch_connection, list_serial_ports)
+│   │   ├── sim_hand.py        Protocol simulator (`simulated: true`), limit switches, 3D collision avoidance
 │   │   └── persistence.py     JSONL session logger (`data/logs/`), saved poses (`data/poses.json`), health flags
-│   └── frontend/              100% dependency-free HTML/CSS/JS workbench UI (`?v=13`)
-├── digital_twin/              ROS 2 modular_hand_bridge, joint_mapping.yaml, placeholder URDF, Three.js /twin/
+│   └── frontend/              100% dependency-free HTML/CSS/JS workbench UI (`?v=15`, Connection bar + Camera View)
+├── digital_twin/
+│   ├── collision.py           3D capsule collision avoidance (`FingerCollisionAvoidance`, cooperative opening yield)
+│   ├── urdf_importer.py       URDF + mesh bundle validator/importer, CLI (`--meshes`, `--reset`), auto-mapping
+│   ├── imported_joint_mapping.yaml  Active mapping (`thumb`, `index`, `middle`, `ring`, `little`)
+│   ├── robot_description/     Placeholder URDF + `hand_urdf/` (21-mesh CAD bundle) + `imported/` active bundle
+│   ├── ros2_bridge/           ROS 2 `modular_hand_bridge` package (`/joint_states`)
+│   └── visualization/         Vendored Three.js 0.160.0 `/twin/` viewer with live URDF upload & clearance HUD
 ├── shared/                    finger_config.yaml, builtin_gestures.yaml, protocol.md
 ├── docs/                      architecture.md, calibration.md, hardware_mapping.md, troubleshooting.md
 ├── scripts/                   run_backend.sh, run_vision.sh, run_tests.sh
@@ -104,7 +111,9 @@ All board pinout and electrical constants are centralized in [`firmware/src/hard
 - **No Power Switch:** `DISABLE` and `RELAX` stop PWM pulses only; servo `5 V` bus remains hardware-powered.
 - **Priority Arbitration (`ControlArbiter`):** `EMERGENCY_STOP` > hardware overcurrent faults > `manual` > `camera` > `gesture`. Only the active mode's source can move fingers; camera commands never switch modes.
 - **Overcurrent Protection:** Latches `fault=true` only on the overloaded finger, stops trajectory and holds output attached without ever raising effort; remaining fingers stay controllable.
-- **Camera Watchdog (`SafetyManager` + `HandController::setMode`):** `750 ms` without an accepted camera command triggers `hold` or `stop` (`SET_SAFE_BEHAVIOR`). Switching modes via `setMode()` clears `camera_link_lost_` unconditionally so leaving `CAMERA` mode clears stale watchdog banners.
+- **Camera Watchdog (`SafetyManager` + `HandController::setMode`):** `750 ms` without an accepted camera command (`SET_POSITIONS` or `PING` keepalive) triggers `hold` or `stop` (`SET_SAFE_BEHAVIOR`). Switching modes via `setMode()` clears `camera_link_lost_` unconditionally so leaving `CAMERA` mode clears stale watchdog banners.
+- **Limit Switches & Finger Selection:** Active-LOW `I1..I5` switch edge gating (`limit_triggered`, `limit_direction`) halts motion into asserted switches while permitting reverse escape; `SET_FINGER_MODE` (`auto`/`manual`), `RESCAN_FINGERS`, and `SET_FINGER_SELECTION` control attached/visible finger outputs.
+- **Simulator 3D Collision Avoidance (`sim_hand.py` + `digital_twin/collision.py`):** Enabled by default (`SET_COLLISION_AVOIDANCE`, `DEFAULT_MIN_CLEARANCE_M = 0.0015` m = `1.5 mm`), keeping fingers non-intersecting during multi-finger motion while cooperatively yielding curled blockers during `OPEN` moves so fingers disengage without deadlocking.
 - **Calibration Persistence:** Firmware calibration values live in RAM only (not written to NVS); re-apply or extend with NVS `Preferences` if power-cycle persistence is needed.
 
 ---
@@ -115,7 +124,7 @@ Designed to work with **either MediaPipe Hand Landmarker** (`hand_landmarker.tas
 
 1. **Camera Selection & Mode Gating (`hand_tracker.py`, `main.py`, `config.yaml`):**
    - `camera.source: pc` uses `select_pc_camera()` (`list_windows_camera_devices` + `score_camera_device`) to prefer the built-in PC webcam (`USB2.0 HD UVC WebCam` / `Integrated`) over external/virtual cameras, reusing the opened DirectShow capture (`return_capture=True`) to avoid double open/close races and auto-reopening after `20` consecutive read failures.
-   - `camera.only_in_camera_mode: true` keeps the physical webcam **CLOSED (LED OFF)** and the OpenCV preview window closed during `SAFE`, `MANUAL`, `GESTURE`, `CALIBRATION`, and `DIGITAL_TWIN`. The webcam opens automatically when controller mode switches to `CAMERA` (pass `--always-on` to override; standalone `--source synthetic` without a backend runs immediately for CI/tests).
+   - `camera.only_in_camera_mode: true` keeps the physical webcam **CLOSED (LED OFF)** and the OpenCV preview window closed during `SAFE`, `MANUAL`, `GESTURE`, `CALIBRATION`, and `DIGITAL_TWIN`. When launched by `dashboard/backend/main.py` (`auto_vision` default unless `--no-vision`), `vision/main.py --source pc --start-tracking --managed --no-display` auto-starts cleanly, sends periodic `PING` keepalives (`heartbeat_s`) even when no hand is in frame so the `750 ms` watchdog never falsely trips, and automatically yields if an external non-managed vision client connects.
 2. **21-Index 3D Finger & Wrist Geometry (`finger_angle.py`):**
    - Extracts `hand_world_landmarks` (metric 3D, preferred) and normalized `hand_landmarks` (for HUD overlay) across landmarks `0` (wrist), `1–4` (thumb), `5–8` (index), `9–12` (middle), `13–16` (ring), `17–20` (little).
    - `compute_wrist_frame()` builds an orthonormal palm frame (`Y: 0→9`, `X: 5→17` handedness-adjusted, `Z = X × Y`) with pitch/roll/yaw, `palm_scale`, and sign-invariant palm tilt check `tilt_deg = acos(|Z.z|)` (avoiding false `edge_on_tilt` dropouts around `140–180°` yaw/pitch when `Z` flips sign).
@@ -131,27 +140,38 @@ Designed to work with **either MediaPipe Hand Landmarker** (`hand_landmarker.tas
 ## 6. Dashboard Backend & Frontend (`dashboard/`)
 
 ### Backend (`dashboard/backend/`)
-- **Single Link Owner (`device.py`):** Connects exclusively via `--mode serial --serial COM8 --baud 115200`, `--mode tcp`, or `--mode simulate` (`sim_hand.py`). Updates `latest_telemetry["mode"]` immediately upon `SET_MODE` / `EMERGENCY_STOP` acknowledgment.
+- **Runtime Link Manager (`device.py`):** Supports CLI boot modes (`--mode simulate`, `--mode serial --serial COM8 --baud 115200`, `--mode tcp --tcp-host ...`) **and live runtime switching** via `DeviceManager.switch_connection()` without restarting FastAPI. Also enumerates COM ports (`list_serial_ports()`), broadcasts `device_status` over `/ws/dashboard` and `/ws/twin`, and updates `latest_telemetry["mode"]` on mode/E-stop acks.
 - **WebSockets (`main.py`):**
   - `/ws/dashboard`: Browser control commands, `hello`, `telemetry` (with advisory health flags), `event`, `device_status`.
-  - `/ws/vision`: Forced `source=camera`; accepts only `SET_POSITIONS`, `STOP`, `EMERGENCY_STOP`, `PING` (returns `mode` on `pong`) plus `vision_frame` JPEGs (`MAX_VISION_WS_BYTES = 262144`) accepted strictly when controller mode is `CAMERA`.
-  - `/ws/twin`: Read-only telemetry broadcast.
+  - `/ws/vision`: Forced `source=camera`; accepts `SET_POSITIONS`, `STOP`, `EMERGENCY_STOP`, `PING` (returns `mode` on `pong`, resets camera watchdog via `_camera_ok`), `vision_hello` (`managed` handoff), plus `vision_frame` JPEGs (`MAX_VISION_WS_BYTES = 262144`) accepted strictly in `CAMERA` mode.
+  - `/ws/twin`: Read-only telemetry broadcast (rejects motion/control commands).
 - **REST Endpoints:**
-  - `/api/health`, `/api/config`, `/api/telemetry`, `POST /api/command`, `GET/POST /api/poses`, `DELETE /api/poses/{name}`, `/api/twin/mapping`, `/docs`.
+  - `/api/health`, `/api/config`, `/api/telemetry`, `/api/device`, `POST /api/device/connect`, `POST /api/command`, `GET/POST /api/poses`, `DELETE /api/poses/{name}`, `/docs`.
+  - Twin endpoints: `/api/twin/mapping`, `/api/twin/urdf`, `POST /api/twin/import`, `POST /api/twin/reset` (also reloads `sim._collision_model`).
   - Mode-gated CV endpoints: `/api/vision/status`, `/api/vision/frame`, `/api/vision/stream` (return `STANDBY` / HTTP `204` outside `CAMERA` mode; cleared automatically by `broadcaster` whenever mode leaves `CAMERA`).
 
-### Frontend (`dashboard/frontend/`, `?v=13`)
+### Frontend (`dashboard/frontend/`, `?v=15`)
 - **Zero-dependency Workbench UI:** Plain light palette (`#f2f4f6` background, `#ffffff` surfaces, `1px solid #d0d7de` `4px` radius, `#0b5cab` primary, `#b42318` E-STOP/fault, `#b45309` / `#fef3c7` contact/warn, `#15803d` / `#dcfce7` nominal), `tabular-nums` monospace on all angles, currents, limits, and timestamps.
-- **Responsive Zero-Scroll Desktop (`>= 1081px`):** Fits top bar, command strip, all 5 finger cards (`CMD`, `EST`, `LIMITS`, sliders, jog controls, current sparkline + overcurrent dashed limit line, contact/fault/cal pills), and bottom drawer within `100vh` at `1280x720`, `1366x768`, and `1440x900` (`<= 1080px` falls back to normal scrolling).
-- **Mode-Exclusive Camera View:** `#btn-camera-view`, `#tab-btn-camera`, and `#drawer-panel-camera` are completely hidden outside `CAMERA` mode. Switching to `CAMERA` reveals and opens **Camera View**, adding `.workbench.camera-expanded` to compact manual controls on the 5 motor cards (keeping telemetry, sparklines, and status/fault pills visible) so the CV video stage + 5 fingertip cards occupy most of the viewport.
+- **Stationary Connection Bar (**.connection-strip**):** Anchored directly under `.topbar` (above dynamic `#banners` so link toggles never shift controls vertically); lets the operator switch between **Simulate**, **Serial** (`Port` datalist + `Scan` + `Baud`), and **Wi-Fi** (`Wi-Fi IP` + TCP `Port`) at runtime, displaying active link descriptions/errors live and hiding `SIMULATED: TRUE` when running on real hardware.
+- **Responsive Zero-Scroll Desktop (`>= 1081px`):** Fits top bar, connection strip, command strip, all 5 finger cards (`CMD`, `EST`, `LIMITS`, sliders, jog controls, current sparkline + overcurrent dashed limit line, `Avoiding` / contact / fault / cal pills), and bottom drawer cleanly.
+- **Mode-Exclusive Camera View & Controls:** `#btn-camera-view`, `#tab-btn-camera`, and `#drawer-panel-camera` are completely hidden outside `CAMERA` mode. Clicking **Enable** inside `CAMERA` mode uses `ensureEnableMode()` (preserves `CAMERA` mode), **Camera View** shows `LAPTOP CAM LIVE`, and switching away turns tracking OFF.
 
 ---
 
 ## 7. Digital Twin (`digital_twin/`)
 
-- **Joint Formula (`joint_mapping.yaml` & `modular_hand_bridge/joint_mapper.py`):**  
+- **Joint Formula (`joint_mapping.yaml` / `imported_joint_mapping.yaml` & `joint_mapper.py`):**  
   `joint_angle_rad = direction * (servo_angle_deg - zero_offset_deg) * (pi / 180) + offset_rad`, clamped to `[lower_rad, upper_rad]` when `clamp_to_limits: true`.
-- **Two Paths:** ROS 2 package (`digital_twin/ros2_bridge/`, `robot_state_publisher` + `/joint_states` + RViz2 using `modular_hand.urdf`) and `/twin/` Three.js browser viewer (vendored Three.js `0.160.0` using `/ws/twin`).
+- **Active CAD URDF Model (`robot_description/hand_urdf/` & `imported/active.urdf`):**
+  - Expanded CAD assembly into plain URDF (`21` links, `21` binary `.stl` meshes, `5` fixed base joints, `15` coupled movable joints) with verified physical order `index, thumb, middle, ring, little`:
+    - `finger_id 1` (`thumb`): `link22`, `link32`, `end_link5` (`zero_offset_deg: 150.0`)
+    - `finger_id 2` (`index`): `link21`, `link31`, `end_link4` (`zero_offset_deg: 160.0`)
+    - `finger_id 3` (`middle`): `link23`, `link35`, `end_link1` (`zero_offset_deg: 160.0`)
+    - `finger_id 4` (`ring`): `link24`, `link34`, `end_link2` (`zero_offset_deg: 155.0`)
+    - `finger_id 5` (`little`): `link25`, `link33`, `end_link3` (`zero_offset_deg: 150.0`)
+- **Two Paths & URDF Importer:** ROS 2 package (`modular_hand_bridge`) + Three.js browser viewer (`/twin/`, vendored Three.js `0.160.0` using `/ws/twin`) supporting direct browser `.urdf` + mesh uploads (`urdf_importer.py`, CLI `--meshes` / `--reset`).
+- **3D Cooperative Collision Avoidance (`digital_twin/collision.py`):**
+  - `FingerCollisionAvoidance` extracts link surface capsules from STL/OBJ/primitive geometry and runs two-pass `resolve_step()` (`1.5 mm` minimum clearance): `Pass 1` clamps advancing collisions via `bisect_max_fraction`; `Pass 2` yields closed neighbor blockers slightly toward their open offsets (`zero_offset_deg`) whenever an opening finger needs room past a crossed finger arc (e.g., `Index` opening beneath curled `Thumb`), preventing interlock deadlocks while keeping `>= 1.5 mm` surface clearance. `/twin/` highlights avoiding joints and displays `AVOIDING (1.5 mm)` / `Min clearance`.
 
 ---
 
@@ -162,21 +182,25 @@ Designed to work with **either MediaPipe Hand Landmarker** (`hand_landmarker.tas
 # Build & flash ESP32-C6 firmware
 python -m platformio run -d firmware -t upload --upload-port COM8
 
-# Start backend on COM8 hardware (or --mode simulate for software sim)
-python dashboard/backend/main.py --mode serial --serial COM8 --baud 115200
+# Start backend in simulation mode (also auto-manages laptop webcam; add --no-vision to disable)
+# Or use the top Connection bar in the UI to switch live to Serial or Wi-Fi
+python dashboard/backend/main.py --mode simulate
 
-# Start CV hand tracker (camera sleeps until dashboard enters CAMERA mode)
-python -u vision/main.py --start-tracking
+# Or start directly on COM8 / TCP Wi-Fi
+python dashboard/backend/main.py --mode serial --serial COM8 --baud 115200
+python dashboard/backend/main.py --mode tcp --tcp-host 192.168.4.50 --tcp-port 8765
 
 # Run all tests
 bash scripts/run_tests.sh
 ```
 
 ### Latest Verified Results
-- `tests/firmware/run_firmware_tests.sh`: **12,801 / 12,801 checks passed** (`-std=c++17 -Wall -Wextra -Werror`).
-- `python -m pytest tests/vision tests/protocol tests/simulation tests/digital_twin -q`: **51 passed** (includes 21-landmark 3D wrist frame & tilt-occlusion tests, camera-mode gating tests, `0–180°` limit tests, protocol/backend/simulator/twin tests).
+- `tests/firmware/run_firmware_tests.sh`: **12,837 / 12,837 checks passed** (`-std=c++17 -Wall -Wextra -Werror`).
+- `python -m pytest tests/vision tests/protocol tests/simulation tests/digital_twin -q`: **59 passed** (covers runtime Serial/Wi-Fi/Simulate switching, active CAD URDF + `FingerCollisionAvoidance` cooperative disengagement, camera `PING` keepalive, limit switches/auto-manual finger selection, 21-landmark 3D wrist frame, and simulator safety rules).
 - `python -m platformio run -d firmware -t upload --upload-port COM8`: **`[SUCCESS]`** (`RAM: 19.3%`, `Flash: 79.7%`).
-- Live integration checks: Verified `SAFE` / `MANUAL` (`camera=OFF`, `/api/vision/frame` HTTP `204`) ↔ `CAMERA` (`USB2.0 HD UVC WebCam` + MediaPipe active, `200 image/jpeg`, continuous `occ=False` even at `+147°` pitch) ↔ `SAFE` (`camera=OFF` immediately), and confirmed `COM8` telemetry reports `(min_angle=0, max_angle=180)` for all 5 fingers.
+- Live browser checks (`/` & `/twin/`):
+  - Verified Thumb (`S1` → `link22/32/end_link5`) and Index (`S2` → `link21/31/end_link4`) 3D STL articulation, global `Close` (`1.50 mm` clearance, `AVOIDING (1.5 mm)`), conflict-free single-finger `Open` on Index, and `LAPTOP CAM LIVE` auto-tracking without `Camera link lost`.
+  - Verified stationary Connection bar switching directly across `Simulate` → `Serial` (`COM5`) → `Wi-Fi` (`192.168.4.55:8765`) → `Simulate` with `0` console or HTTP `4xx`/`5xx` errors.
 
 ---
 
@@ -185,11 +209,9 @@ bash scripts/run_tests.sh
 1. **Bench Mechanical & Electrical Calibration:**
    - Now that travel limits span the full `0°–180°`, physically verify tendon/linkage mechanical stops on Fingers `1..5` (starting carefully before commanding `0°` or `180°` extremes) and record calibrated `open_angle`, `closed_angle`, idle current baselines, and contact/overcurrent thresholds into `firmware/src/config/finger_1..5.h` and `shared/finger_config.yaml`.
    - Measure 5 V servo supply droop and `0.5658 Ω` shunt temperature rise under loaded stall conditions on all 5 channels.
-2. **Real URDF & ROS 2 Launch:**
-   - Export/create the measured CAD URDF in `digital_twin/robot_description/urdf/`, update `digital_twin/joint_mapping.yaml` (`placeholder: false`), and build/launch `colcon build --packages-select modular_hand_bridge` + `ros2 launch modular_hand_bridge twin.launch.py` on a ROS 2 system.
-3. **Optional Visual Review & Git Sync:**
-   - Visually inspect all desktop views (especially **Camera View** during `CAMERA` mode) in your browser at `http://127.0.0.1:8000/`.
-   - Local changes made after commit `41063be` (HAL/ADC fixes, 21-point 3D + pointing CV, mode-exclusive Camera View, `0–180°` servo limits, and updated docs/tests) are uncommitted in the workspace — review with `git status` / `git diff` and commit/push when ready.
+2. **Real Hardware Link Bring-Up & ROS 2 Launch:**
+   - Flash/power the ESP32-C6 over USB serial (`COMx`) or Wi-Fi TCP and connect live from the dashboard **Connection** bar (verifying live telemetry, limit switches, and joint signs against the CAD `/twin/` model).
+   - Build and run `colcon build --packages-select modular_hand_bridge` + `ros2 launch modular_hand_bridge twin.launch.py` on a ROS 2 machine using `digital_twin/robot_description/imported/active.urdf` + `digital_twin/imported_joint_mapping.yaml`.
    - Add NVS persistence (`Preferences`) in firmware only if retaining runtime calibrations across power cycles is desired.
 
 ---
