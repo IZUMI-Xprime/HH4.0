@@ -4,7 +4,7 @@
 **Repository Root:** `E:\HH 4.0` (`origin`: `https://github.com/IZUMI-Xprime/HH4.0.git`)  
 **Date:** December 18, 2026  
 **Controller Target:** PCB Cupid Glyph C6 (`GD002-Glyph-C6` / `ESP32-C6-MINI-1-N4`, verified live on `COM8`)  
-**Recent Commits:** `0434576` (limit switches, URDF importer, CV mapping), `8f31cea` (CAD URDF, cooperative 3D collision avoidance, laptop webcam auto-tracking, dashboard Serial/Wi-Fi link switching)
+**Recent Commits:** `0434576` (limit switches, URDF importer, CV mapping), `8f31cea` (CAD URDF, cooperative 3D collision avoidance, laptop webcam auto-tracking, dashboard Serial/Wi-Fi link switching), `af489c2` (finger limits 140°–180° and 40° URDF swing mapping), `9e1d97c` (HANDOVER/README update)
 
 This document captures the full architecture, hardware bring-up, firmware, 3D vision pipeline, FastAPI backend, workbench UI, digital twin, tests, and remaining physical-bench items for handing over the project.
 
@@ -14,7 +14,7 @@ This document captures the full architecture, hardware bring-up, firmware, 3D vi
 
 | Area | Status | Notes |
 |---|---|---|
-| **Firmware (`firmware/`)** | **Verified on Hardware** | Built cleanly with PlatformIO (`RAM: 19.3%`, `Flash: 79.7%`), flashed to ESP32-C6 on `COM8`, tested with real Servo 1 (`0.0°` actuation), `0.0° – 180.0°` travel limits, active-LOW `I1..I5` limit switches, and `auto`/`manual` finger selection (`SET_FINGER_MODE`, `RESCAN_FINGERS`, `SET_FINGER_SELECTION`). |
+| **Firmware (`firmware/`)** | **Verified on Hardware** | Built cleanly with PlatformIO (`RAM: 19.3%`, `Flash: 79.7%`), flashed to ESP32-C6 on `COM8`, tested with real Servo 1 (`0.0°` actuation), `140.0° – 180.0°` travel limits (40° swing, open `180°`, closed `140°`), active-LOW `I1..I5` limit switches, and `auto`/`manual` finger selection (`SET_FINGER_MODE`, `RESCAN_FINGERS`, `SET_FINGER_SELECTION`). |
 | **Host Firmware C++ Suite** | **Verified** | `tests/firmware/run_firmware_tests.sh` compiled cleanly (`-std=c++17 -Wall -Wextra -Werror`) and passed **12,837 / 12,837 checks**. |
 | **Computer Vision (`vision/`)** | **Verified on PC Webcam** | Auto-managed laptop webcam (`USB2.0 HD UVC WebCam` + MediaPipe 21-point 3D tracking + wrist frame), `OpenCVHandDetector` fallback, `CAMERA`-mode-only gating, periodic `PING` keepalives (`heartbeat_s`), and `vision_frame` freshness keepalive. |
 | **Dashboard Backend & Simulator** | **Verified** | Runtime link switching (`DeviceManager.switch_connection`, `GET /api/device`, `POST /api/device/connect` for `simulate` / `serial` / `tcp` + COM scan), auto-managed vision subprocess (`--managed`), URDF import/reset APIs (`/api/twin/urdf`, `/api/twin/import`, `/api/twin/reset`), and simulator 3D collision avoidance. |
@@ -33,7 +33,7 @@ E:\HH 4.0\
 │   ├── lib/ArduinoJson/       Vendored ArduinoJson 7.4.2
 │   └── src/
 │       ├── hardware_config.h  Authoritative GPIOs, shunt bank math, ADC/PWM constants, static_asserts
-│       ├── config/finger_1..5.h  Per-finger config (all travel limits 0.0f..180.0f, placeholder currents/open/closed)
+│       ├── config/finger_1..5.h  Per-finger config (all travel limits 140.0f..180.0f, open 180.0f, closed 140.0f, placeholder currents)
 │       ├── finger_config.*    Config table + compile/runtime validator
 │       ├── hal.h, hal_esp32.* ESP32 LEDC PWM, eFuse ADC_6db + pull-down, HWCDC USB + TCP transport
 │       ├── MotionPlanner.*    Linear, Trapezoid, S-Curve open-loop trajectory profiles
@@ -98,9 +98,12 @@ All board pinout and electrical constants are centralized in [`firmware/src/hard
 2. **USB CDC Telemetry Framing (`hal_esp32.cpp` `BridgeTransport` + `platformio.ini`):**
    - Configured `Serial.setRxBufferSize(2048)`, `Serial.setTxBufferSize(16384)`, `Serial.setTxTimeoutMs(10)`, and atomic line writes (`availableForWrite() >= len + 1`) so ~`5 KB` telemetry lines never truncate or stall USB CDC.
    - Set `-DCORE_DEBUG_LEVEL=0` and suppressed pre-boot prints so the serial port emits clean JSON lines immediately from boot.
-3. **Full Servo Range (`firmware/src/config/finger_1..5.h` & `shared/finger_config.yaml`):**
-   - Maximized all five `min_angle` / `max_angle` bounds from the narrow placeholder sub-ranges (`10..170` / `15..165` / `20..165`) to **`0.0° – 180.0°`** across both firmware C++ headers and `shared/finger_config.yaml` (`open_angle` / `closed_angle` calibration defaults remain distinct inside `[20°, 160°]`).
-   - Verified Servo 1 (`GPIO9`) responding to `0.0°` and telemetry reporting `min_angle=0, max_angle=180` across all 5 channels on `COM8`.
+3. **40° Servo Swing (`firmware/src/config/finger_1..5.h` & `shared/finger_config.yaml`):**
+   - All five fingers use **`min_angle = 140.0°`, `max_angle = 180.0°`, `open_angle = 180.0°`, `closed_angle = 140.0°`** in both the firmware C++ headers and `shared/finger_config.yaml`. Each servo has a 40° swing, and a high angle is open.
+   - The same defaults are in the FirmGen firmware (`E:\FIRMGEN\HH4.0\my_firmware`, `firmware/modules/hand_core.c`, repo `IZUMI-Xprime/HH-4.0-FirmGen`, branch `FG-my-work`).
+   - Verified live telemetry on `COM8` reports `min_angle=140, max_angle=180, open_angle=180, closed_angle=140` for all 5 fingers.
+4. **Known Board Issue (S4 / Ring):**
+   - On the current Glyph C6 board, `GPIO6` (`D6`, `I2`) is shorted to `GPIO7` (`D7`, `Servo_5` output, held LOW at idle). This makes the Ring finger (`S4`) read as always attached. Fix the solder bridge between `D6` and `D7`.
 
 ---
 
@@ -162,13 +165,14 @@ Designed to work with **either MediaPipe Hand Landmarker** (`hand_landmarker.tas
 
 - **Joint Formula (`joint_mapping.yaml` / `imported_joint_mapping.yaml` & `joint_mapper.py`):**  
   `joint_angle_rad = direction * (servo_angle_deg - zero_offset_deg) * (pi / 180) + offset_rad`, clamped to `[lower_rad, upper_rad]` when `clamp_to_limits: true`.
+- **40° Swing Mapping:** All fingers use `zero_offset_deg: 180.0` and `offset_rad: 0.0`. Directions are scaled so servo `180°` gives `0 rad` (straight) and servo `140°` gives the full URDF flexion limit: MCP (`link21..25`) `+1.25`; PIP index `link31` `+1.125`, PIP `link32..35` `-1.125`; DIP `end_link1..5` `+2.25`. URDF joint limits are unchanged.
 - **Active CAD URDF Model (`robot_description/hand_urdf/` & `imported/active.urdf`):**
   - Expanded CAD assembly into plain URDF (`21` links, `21` binary `.stl` meshes, `5` fixed base joints, `15` coupled movable joints) with verified physical order `index, thumb, middle, ring, little`:
-    - `finger_id 1` (`thumb`): `link22`, `link32`, `end_link5` (`zero_offset_deg: 150.0`)
-    - `finger_id 2` (`index`): `link21`, `link31`, `end_link4` (`zero_offset_deg: 160.0`)
-    - `finger_id 3` (`middle`): `link23`, `link35`, `end_link1` (`zero_offset_deg: 160.0`)
-    - `finger_id 4` (`ring`): `link24`, `link34`, `end_link2` (`zero_offset_deg: 155.0`)
-    - `finger_id 5` (`little`): `link25`, `link33`, `end_link3` (`zero_offset_deg: 150.0`)
+    - `finger_id 1` (`thumb`): `link22`, `link32`, `end_link5`
+    - `finger_id 2` (`index`): `link21`, `link31`, `end_link4`
+    - `finger_id 3` (`middle`): `link23`, `link35`, `end_link1`
+    - `finger_id 4` (`ring`): `link24`, `link34`, `end_link2`
+    - `finger_id 5` (`little`): `link25`, `link33`, `end_link3`
 - **Two Paths & URDF Importer:** ROS 2 package (`modular_hand_bridge`) + Three.js browser viewer (`/twin/`, vendored Three.js `0.160.0` using `/ws/twin`) supporting direct browser `.urdf` + mesh uploads (`urdf_importer.py`, CLI `--meshes` / `--reset`).
 - **3D Cooperative Collision Avoidance (`digital_twin/collision.py`):**
   - `FingerCollisionAvoidance` extracts link surface capsules from STL/OBJ/primitive geometry and runs two-pass `resolve_step()` (`1.5 mm` minimum clearance): `Pass 1` clamps advancing collisions via `bisect_max_fraction`; `Pass 2` yields closed neighbor blockers slightly toward their open offsets (`zero_offset_deg`) whenever an opening finger needs room past a crossed finger arc (e.g., `Index` opening beneath curled `Thumb`), preventing interlock deadlocks while keeping `>= 1.5 mm` surface clearance. `/twin/` highlights avoiding joints and displays `AVOIDING (1.5 mm)` / `Min clearance`.
@@ -207,7 +211,8 @@ bash scripts/run_tests.sh
 ## 9. Remaining Bench / Future Owner Tasks
 
 1. **Bench Mechanical & Electrical Calibration:**
-   - Now that travel limits span the full `0°–180°`, physically verify tendon/linkage mechanical stops on Fingers `1..5` (starting carefully before commanding `0°` or `180°` extremes) and record calibrated `open_angle`, `closed_angle`, idle current baselines, and contact/overcurrent thresholds into `firmware/src/config/finger_1..5.h` and `shared/finger_config.yaml`.
+   - Travel limits are `140°–180°` (40° swing). Physically verify tendon/linkage mechanical stops on Fingers `1..5` (starting carefully before commanding `140°` or `180°`) and record calibrated `open_angle`, `closed_angle`, idle current baselines, and contact/overcurrent thresholds into `firmware/src/config/finger_1..5.h` and `shared/finger_config.yaml`.
+   - Fix the `D6`–`D7` solder bridge on the Glyph C6 board so the Ring finger (`S4`) presence switch reads correctly.
    - Measure 5 V servo supply droop and `0.5658 Ω` shunt temperature rise under loaded stall conditions on all 5 channels.
 2. **Real Hardware Link Bring-Up & ROS 2 Launch:**
    - Flash/power the ESP32-C6 over USB serial (`COMx`) or Wi-Fi TCP and connect live from the dashboard **Connection** bar (verifying live telemetry, limit switches, and joint signs against the CAD `/twin/` model).
