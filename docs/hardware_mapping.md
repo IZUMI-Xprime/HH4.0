@@ -44,6 +44,16 @@ verification.
 | Input 5 | `I5` | D14 | **14** | Active-low, external 4.7 kΩ pull-up |
 | External LED | `LED` | MI | **23** | **Not** the on-board LED |
 
+`I1..I5` are wired to normally-open limit switches (`COM` -> `I_n`, `NO` -> `GND`,
+with external 4.7 kΩ pull-ups + `INPUT_PULLUP`):
+- **Boot / `AUTO` presence:** `I_n == LOW` attaches that finger (starting in
+  home-switch clearance until `I_n` opens `HIGH`).
+- **Active-LOW limit trip:** Once clear (`HIGH`), a `HIGH -> LOW` transition
+  triggers `LIMIT_TRIGGERED`, stops motion in that direction, and permits
+  reversing off the switch until `I_n` returns `HIGH`.
+- **`MANUAL` override:** `SET_FINGER_MODE` / `SET_FINGER_SELECTION` lets an
+  operator force any subset of channels visible/active in the dashboard.
+
 > The Glyph C6 on-board LED is GPIO14, which is `I5` on this PCB. Do not drive
 > GPIO14 as an LED. The external `LED` net is GPIO23.
 

@@ -516,13 +516,20 @@ class VisionApp:
         self.last_frame_time = now_mono
         timestamp_ms = int(now_mono * 1000.0)
 
-        observation: Optional[HandObservation] = self.tracker.detect(frame, timestamp_ms)
+        # Mirror webcam input before detection so MediaPipe receives selfie view
+        # (matching its Left/Right classifier training orientation).
+        mirror = self.mirror_preview and not self.synthetic
+        proc_frame = cv2.flip(frame, 1) if mirror else frame
+
+        observation: Optional[HandObservation] = self.tracker.detect(proc_frame, timestamp_ms)
         raw: Optional[np.ndarray] = None
+        calib_human: Optional[np.ndarray] = None
         joint_angles: Optional[Dict[str, Dict[str, float]]] = None
         wrist_frame: Optional[WristFrame] = None
 
         if observation is not None:
             geom_lms = observation.geometry_landmarks if self.use_world_landmarks else observation.landmarks
+            geom_mirrored = mirror and not isinstance(self.detector, OpenCVHandDetector)
             wrist_frame = compute_wrist_frame(
                 geom_lms,
                 handedness=observation.handedness,
@@ -530,6 +537,7 @@ class VisionApp:
                 min_palm_facing=self.min_palm_facing,
                 min_palm_scale=self.min_palm_scale,
                 min_landmark_visibility=self.min_landmark_visibility,
+                mirrored=geom_mirrored,
             )
             joint_angles = calculate_joint_angles(
                 geom_lms,
@@ -538,6 +546,7 @@ class VisionApp:
                 wrist_frame=wrist_frame,
             )
             raw = np.asarray([joint_angles[name]["flexion"] for name in FINGER_NAMES], dtype=float)
+            calib_human = self.calibration.normalize(raw)
 
         self.process_calibration(None if (wrist_frame is not None and wrist_frame.occluded) else raw)
 
@@ -605,18 +614,15 @@ class VisionApp:
         else:
             status_lines.append(self.session.instruction())
 
-        # Flip raw camera frame before drawing HUD so text stays readable.
-        mirror = self.mirror_preview and not self.synthetic
-        display_base = cv2.flip(frame, 1) if mirror else frame
-
+        display_flex = calib_human if calib_human is not None else raw
         annotated = self.tracker.draw_overlay(
-            display_base,
+            proc_frame,
             observation,
-            flexions=raw,
+            flexions=display_flex,
             status_lines=status_lines,
             wrist_frame=wrist_frame,
             simulated=self.synthetic,
-            mirror=mirror,
+            mirror=False,
         )
 
         # Compact per-finger joint angle readout (degrees + thumb opposition).
@@ -670,21 +676,25 @@ class VisionApp:
             if ok_jpg:
                 pose = "NO_HAND"
                 tips = []
-                if observation is not None and raw is not None:
-                    idx_open = float(raw[1]) < 0.35
-                    others_closed = float(raw[2]) > 0.45 and float(raw[3]) > 0.45 and float(raw[4]) > 0.45
+                if observation is not None and display_flex is not None:
+                    idx_open = float(display_flex[1]) < 0.30
+                    others_closed = (
+                        float(display_flex[2]) > 0.50
+                        and float(display_flex[3]) > 0.50
+                        and float(display_flex[4]) > 0.50
+                    )
                     if idx_open and others_closed:
                         pose = "POINTING"
-                    elif all(float(v) < 0.28 for v in raw):
+                    elif all(float(v) < 0.25 for v in display_flex):
                         pose = "OPEN"
-                    elif all(float(v) > 0.55 for v in raw):
+                    elif all(float(v) > 0.65 for v in display_flex):
                         pose = "FIST"
                     else:
                         pose = "ACTIVE"
                     for tidx in (4, 8, 12, 16, 20):
                         if tidx < len(observation.landmarks):
                             lm = observation.landmarks[tidx]
-                            tips.append([round(1.0 - lm.x if mirror else lm.x, 3), round(lm.y, 3)])
+                            tips.append([round(lm.x, 3), round(lm.y, 3)])
                 meta = {
                     "detector": self.detector_kind,
                     "hand": observation is not None,
@@ -698,7 +708,7 @@ class VisionApp:
                         "roll": round(wrist_frame.roll_deg, 1),
                         "yaw": round(wrist_frame.yaw_deg, 1),
                     } if wrist_frame is not None and wrist_frame.valid else None,
-                    "flexions": [round(float(v), 3) for v in raw] if raw is not None else None,
+                    "flexions": [round(float(v), 3) for v in display_flex] if display_flex is not None else None,
                     "tips": tips,
                     "simulated": self.synthetic,
                 }
@@ -733,7 +743,7 @@ class VisionApp:
                 self.detector.clear_background()
                 self.set_status("Background mask cleared")
             else:
-                self.detector.capture_background(frame)
+                self.detector.capture_background(proc_frame)
                 self.set_status("Background captured (hold hand inside zone)")
 
         # One-line stdout status at 2 Hz for headless use and logs.

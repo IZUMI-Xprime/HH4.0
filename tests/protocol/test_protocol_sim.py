@@ -837,3 +837,87 @@ def test_session_logging_records_commands_telemetry_and_events(tmp_path):
     assert any(r.get("kind") == "command" and r.get("message", {}).get("command") == "EMERGENCY_STOP" for r in lines)
     assert any(r.get("type") == "event" and r.get("data", {}).get("event") == "estop" for r in lines)
     assert any(r.get("kind") == "pose_saved" for r in lines) is False  # no pose saved in this test
+
+
+def test_finger_selection_limit_switch_and_workbench_assets(backend):
+    client, app = backend
+    sim = app.state.device.sim
+
+    # Frontend exposes new auto/manual finger selector & ?v=14 assets.
+    idx = client.get("/")
+    assert idx.status_code == 200
+    assert "styles.css?v=14" in idx.text and "app.js?v=14" in idx.text
+    assert 'id="finger-mode-segmented"' in idx.text and 'id="manual-finger-toggles"' in idx.text
+    assert 'data-role="limit-pill"' in client.get("/app.js").text
+
+    # Simulate physical I2 & I4 active-LOW and rescan in Auto mode.
+    sim.set_aux_input(2, True, 0)
+    sim.set_aux_input(4, True, 0)
+    r = cmd(client, {"command": "RESCAN_FINGERS", "source": "manual"})
+    assert r["ok"] and r["value"] == 2
+    t = wait_telemetry(client, lambda x: x.get("finger_select_mode") == "auto" and x.get("attached_fingers") == 2)
+    by_id = fingers_by_id(t)
+    assert by_id[2]["available"] is True and by_id[4]["available"] is True
+    assert by_id[1]["available"] is False and by_id[1]["fault"] is False
+
+    # Move S2 (open=180, closed=0) off home switch then trigger HIGH->LOW limit stop.
+    assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
+    assert cmd(client, {"command": "ENABLE", "finger": 2})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 140.0})["ok"]
+    wait_telemetry(client, lambda x: fingers_by_id(x)[2]["commanded_position"] < 170.0)
+    sim.set_aux_input(2, False, 500)
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 20.0})["ok"]
+    wait_telemetry(client, lambda x: fingers_by_id(x)[2]["moving"] is True)
+    sim.set_aux_input(2, True, 600)
+    t_lim = wait_telemetry(client, lambda x: fingers_by_id(x)[2]["limit_triggered"] is True)
+    assert fingers_by_id(t_lim)[2]["limit_direction"] == -1
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 5.0})["code"] == "LIMIT_VIOLATION"
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 175.0})["ok"]
+
+    # Manual finger toggle overrides Auto detection.
+    r_man = cmd(client, {"command": "SET_FINGER_SELECTION", "fingers": [True, False, False, False, False]})
+    assert r_man["ok"] and r_man["value"] == 1
+    t_man = wait_telemetry(client, lambda x: x.get("finger_select_mode") == "manual" and x.get("attached_fingers") == 1)
+    by_id_man = fingers_by_id(t_man)
+    assert by_id_man[1]["available"] is True and by_id_man[2]["available"] is False
+
+
+def test_twin_urdf_import_and_reset_endpoints(tmp_path):
+    import shutil
+
+    twin_copy = tmp_path / "digital_twin"
+    shutil.copytree(REPO_ROOT / "digital_twin", twin_copy)
+    settings = BackendSettings(mode="simulate", data_dir=tmp_path / "data", log_enabled=False, twin_dir=twin_copy)
+    app = make_app(settings)
+    with TestClient(app) as client:
+        # Initial placeholder URDF endpoint.
+        cur = client.get("/api/twin/urdf").json()
+        assert cur["imported"] is False
+        assert cur["summary"]["robot_name"] == "modular_hand"
+        assert client.get(cur["urdf_url"]).status_code == 200
+
+        # Import a custom URDF + ASCII STL mesh.
+        urdf_xml = """<?xml version="1.0"?>
+        <robot name="imported_hand">
+          <link name="wrist_base"/>
+          <link name="thumb_phalanx"><visual><geometry><mesh filename="package://hand/meshes/thumb.stl"/></geometry></visual></link>
+          <joint name="thumb_curl" type="revolute">
+            <parent link="wrist_base"/><child link="thumb_phalanx"/>
+            <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/>
+            <limit lower="0.0" upper="1.5" effort="0.5" velocity="2.0"/>
+          </joint>
+        </robot>"""
+        stl_b64 = base64.b64encode(b"solid t\nendsolid t\n").decode("ascii")
+        imp = client.post("/api/twin/import", json={"urdf_xml": urdf_xml, "meshes": [{"name": "thumb.stl", "content_b64": stl_b64}]})
+        assert imp.status_code == 200, imp.text
+        body = imp.json()
+        assert body["imported"] is True
+        assert body["summary"]["robot_name"] == "imported_hand"
+        assert body["summary"]["missing_meshes"] == []
+        assert client.get("/twin/description/imported/meshes/thumb.stl").status_code == 200
+        assert client.get("/api/twin/mapping").json()["imported"] is True
+
+        # Reset restores placeholder URDF.
+        rst = client.post("/api/twin/reset")
+        assert rst.status_code == 200 and rst.json()["imported"] is False
+        assert client.get("/api/twin/mapping").json()["imported"] is False

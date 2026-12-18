@@ -1,6 +1,7 @@
 #include "HandController.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -29,11 +30,21 @@ HandController::HandController()
       event_count_(0) {
     for (uint8_t i = 0; i < kCount; ++i) {
         available_[i] = false;
+        configured_[i] = false;
+        auto_attached_[i] = false;
+        manual_selected_[i] = false;
         aux_inputs_[i] = false;
+        left_home_switch_[i] = true;
+        limit_triggered_[i] = false;
+        limit_hit_dir_[i] = 0;
+        last_motion_dir_[i] = 0;
+        prev_position_[i] = 0.0f;
         prev_contact_[i] = false;
         prev_warning_[i] = false;
         prev_fault_[i] = false;
     }
+    finger_select_mode_ = FingerSelectMode::MANUAL;
+    last_now_ms_ = 0;
     for (uint8_t i = 0; i < 6; ++i) last_motion_ms_[i] = 0;
     std::memset(&active_gesture_, 0, sizeof(active_gesture_));
     resetEvents();
@@ -54,9 +65,20 @@ bool HandController::begin(IPwmOutput* outputs[kCount], const FingerConfig* conf
     resetEvents();
     for (uint8_t i = 0; i < 6; ++i) last_motion_ms_[i] = 0;
 
+    finger_select_mode_ = FingerSelectMode::MANUAL;
+    last_now_ms_ = 0;
+
     bool all_ok = true;
     for (uint8_t i = 0; i < kCount; ++i) {
         available_[i] = false;
+        configured_[i] = false;
+        auto_attached_[i] = false;
+        manual_selected_[i] = false;
+        left_home_switch_[i] = !aux_inputs_[i];
+        limit_triggered_[i] = false;
+        limit_hit_dir_[i] = 0;
+        last_motion_dir_[i] = 0;
+        prev_position_[i] = 0.0f;
         prev_contact_[i] = false;
         prev_warning_[i] = false;
         prev_fault_[i] = false;
@@ -74,7 +96,11 @@ bool HandController::begin(IPwmOutput* outputs[kCount], const FingerConfig* conf
             all_ok = false;
             continue;
         }
+        configured_[i] = true;
+        auto_attached_[i] = true;
+        manual_selected_[i] = true;
         available_[i] = true;
+        prev_position_[i] = fingers_[i].getPosition();
     }
     return all_ok;
 }
@@ -83,6 +109,14 @@ uint8_t HandController::availableCount() const {
     uint8_t n = 0;
     for (uint8_t i = 0; i < kCount; ++i) {
         if (available_[i]) ++n;
+    }
+    return n;
+}
+
+uint8_t HandController::configuredCount() const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < kCount; ++i) {
+        if (configured_[i]) ++n;
     }
     return n;
 }
@@ -191,6 +225,18 @@ OpResult HandController::setPosition(int finger_number, float angle_deg, Command
     r = requireMotion(source, true, now_ms);
     if (!r.ok()) return r;
 
+    if (fingers_[index].hasFault()) return OpResult::failure(ResultCode::FAULT_ACTIVE);
+    if (!fingers_[index].isEnabled() || fingers_[index].isRelaxed()) {
+        return OpResult::failure(ResultCode::DISABLED_STATE);
+    }
+    if (!std::isfinite(angle_deg)) return OpResult::failure(ResultCode::INVALID_ARGUMENT);
+    if (angle_deg < configs_[index].min_angle_deg || angle_deg > configs_[index].max_angle_deg) {
+        return OpResult::failure(ResultCode::OUT_OF_RANGE);
+    }
+    if (limitBlocksMove(index, angle_deg)) {
+        return OpResult::failure(ResultCode::LIMIT_VIOLATION);
+    }
+
     r = fingers_[index].setPosition(angle_deg);
     if (r.ok() && source == CommandSource::CAMERA) noteAcceptedCameraCommand(now_ms);
     return r;
@@ -215,10 +261,15 @@ OpResult HandController::setPositions(const float angles_deg[kCount], CommandSou
     uint8_t applied = 0;
     ResultCode first_failure = ResultCode::OK;
     for (uint8_t i = 0; i < kCount; ++i) {
-        if (!available_[i] || !fingerControllable(fingers_[i])) {
+        if (!available_[i]) continue;
+        if (!fingerControllable(fingers_[i])) {
             if (first_failure == ResultCode::OK) {
                 first_failure = fingers_[i].hasFault() ? ResultCode::FAULT_ACTIVE : ResultCode::DISABLED_STATE;
             }
+            continue;
+        }
+        if (limitBlocksMove(i, angles_deg[i])) {
+            if (first_failure == ResultCode::OK) first_failure = ResultCode::LIMIT_VIOLATION;
             continue;
         }
         const OpResult fr = fingers_[i].setPosition(angles_deg[i]);
@@ -241,6 +292,18 @@ OpResult HandController::jog(int finger_number, float delta_deg, CommandSource s
     if (!r.ok()) return r;
     r = requireMotion(source, true, now_ms);
     if (!r.ok()) return r;
+    if (fingers_[index].hasFault()) return OpResult::failure(ResultCode::FAULT_ACTIVE);
+    if (!fingers_[index].isEnabled() || fingers_[index].isRelaxed()) {
+        return OpResult::failure(ResultCode::DISABLED_STATE);
+    }
+    if (!std::isfinite(delta_deg)) return OpResult::failure(ResultCode::INVALID_ARGUMENT);
+    if (std::fabs(delta_deg) > 180.0f) return OpResult::failure(ResultCode::OUT_OF_RANGE);
+    float goal = fingers_[index].getTarget() + delta_deg;
+    if (goal < configs_[index].min_angle_deg) goal = configs_[index].min_angle_deg;
+    if (goal > configs_[index].max_angle_deg) goal = configs_[index].max_angle_deg;
+    if (limitBlocksMove(index, goal)) {
+        return OpResult::failure(ResultCode::LIMIT_VIOLATION);
+    }
     r = fingers_[index].jog(delta_deg);
     if (r.ok() && source == CommandSource::CAMERA) noteAcceptedCameraCommand(now_ms);
     return r;
@@ -266,10 +329,16 @@ OpResult HandController::applyAllOpenClose(bool open, CommandSource source, uint
     uint8_t applied = 0;
     ResultCode first_failure = ResultCode::OK;
     for (uint8_t i = 0; i < kCount; ++i) {
-        if (!available_[i] || !fingerControllable(fingers_[i])) {
+        if (!available_[i]) continue;
+        if (!fingerControllable(fingers_[i])) {
             if (first_failure == ResultCode::OK) {
                 first_failure = fingers_[i].hasFault() ? ResultCode::FAULT_ACTIVE : ResultCode::DISABLED_STATE;
             }
+            continue;
+        }
+        const float target = open ? configs_[i].open_angle_deg : configs_[i].closed_angle_deg;
+        if (limitBlocksMove(i, target)) {
+            if (first_failure == ResultCode::OK) first_failure = ResultCode::LIMIT_VIOLATION;
             continue;
         }
         const OpResult fr = open ? fingers_[i].open() : fingers_[i].close();
@@ -530,13 +599,18 @@ OpResult HandController::applyFractions(const float fractions[kCount], uint32_t 
     uint8_t applied = 0;
     ResultCode first_failure = ResultCode::OK;
     for (uint8_t i = 0; i < kCount; ++i) {
-        if (!available_[i] || !fingerControllable(fingers_[i])) {
+        if (!available_[i]) continue;
+        if (!fingerControllable(fingers_[i])) {
             if (first_failure == ResultCode::OK) {
                 first_failure = fingers_[i].hasFault() ? ResultCode::FAULT_ACTIVE : ResultCode::DISABLED_STATE;
             }
             continue;
         }
         const float angle = calibration::fractionToAngle(configs_[i], fractions[i]);
+        if (limitBlocksMove(i, angle)) {
+            if (first_failure == ResultCode::OK) first_failure = ResultCode::LIMIT_VIOLATION;
+            continue;
+        }
         const OpResult r = fingers_[i].setPosition(angle);
         if (r.ok()) {
             ++applied;
@@ -640,11 +714,25 @@ void HandController::handleCameraWatchdog(uint32_t now_ms) {
 }
 
 void HandController::update(float dt_s, const uint16_t raw_adc[kCount], uint32_t now_ms) {
+    last_now_ms_ = now_ms;
     if (raw_adc == nullptr) return;
     for (uint8_t i = 0; i < kCount; ++i) {
-        if (!available_[i]) continue;
+        if (!available_[i]) {
+            last_motion_dir_[i] = 0;
+            continue;
+        }
+        const float before_pos = fingers_[i].getPosition();
         fingers_[i].update(dt_s, raw_adc[i], now_ms);
         const FingerStatus st = fingers_[i].getStatus();
+        const float moved = st.commanded_position - before_pos;
+        if (moved > 1e-4f) {
+            last_motion_dir_[i] = 1;
+        } else if (moved < -1e-4f) {
+            last_motion_dir_[i] = -1;
+        } else if (!st.moving) {
+            last_motion_dir_[i] = 0;
+        }
+        prev_position_[i] = st.commanded_position;
         if (st.fault && !prev_fault_[i]) {
             pushEvent(HandEventType::FINGER_FAULT, static_cast<uint8_t>(i + 1), now_ms, "overcurrent fault");
         }
@@ -669,8 +757,136 @@ uint32_t HandController::lastMotionMs(CommandSource source) const {
     return idx < 6 ? last_motion_ms_[idx] : 0;
 }
 
+OpResult HandController::setFingerSelectMode(FingerSelectMode mode, CommandSource source, uint32_t now_ms) {
+    if (source != CommandSource::MANUAL && source != CommandSource::SYSTEM) {
+        return OpResult::failure(ResultCode::SOURCE_NOT_ALLOWED);
+    }
+    finger_select_mode_ = mode;
+    recomputeAvailability(now_ms, true);
+    return OpResult::success(static_cast<float>(availableCount()));
+}
+
+OpResult HandController::setFingerSelection(const bool selected[kCount], CommandSource source, uint32_t now_ms) {
+    if (source != CommandSource::MANUAL && source != CommandSource::SYSTEM) {
+        return OpResult::failure(ResultCode::SOURCE_NOT_ALLOWED);
+    }
+    if (selected == nullptr) return OpResult::failure(ResultCode::INVALID_ARGUMENT);
+    for (uint8_t i = 0; i < kCount; ++i) {
+        manual_selected_[i] = configured_[i] && selected[i];
+    }
+    finger_select_mode_ = FingerSelectMode::MANUAL;
+    recomputeAvailability(now_ms, true);
+    return OpResult::success(static_cast<float>(availableCount()));
+}
+
+OpResult HandController::rescanFingers(CommandSource source, uint32_t now_ms) {
+    if (source != CommandSource::MANUAL && source != CommandSource::SYSTEM) {
+        return OpResult::failure(ResultCode::SOURCE_NOT_ALLOWED);
+    }
+    finger_select_mode_ = FingerSelectMode::AUTO;
+    for (uint8_t i = 0; i < kCount; ++i) {
+        const bool present = configured_[i] && aux_inputs_[i];
+        auto_attached_[i] = present;
+        limit_triggered_[i] = false;
+        limit_hit_dir_[i] = 0;
+        left_home_switch_[i] = !present;
+    }
+    recomputeAvailability(now_ms, false);
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "auto scan attached %u/5", static_cast<unsigned>(availableCount()));
+    pushEvent(HandEventType::FINGER_PRESENCE, 0, now_ms, msg);
+    return OpResult::success(static_cast<float>(availableCount()));
+}
+
+void HandController::recomputeAvailability(uint32_t now_ms, bool emit_events) {
+    for (uint8_t i = 0; i < kCount; ++i) {
+        const bool prev = available_[i];
+        const bool want = (finger_select_mode_ == FingerSelectMode::AUTO) ? auto_attached_[i] : manual_selected_[i];
+        const bool next = configured_[i] && want;
+        available_[i] = next;
+        if (prev && !next) {
+            fingers_[i].relax();
+            limit_triggered_[i] = false;
+            limit_hit_dir_[i] = 0;
+            if (emit_events) {
+                pushEvent(HandEventType::FINGER_PRESENCE, static_cast<uint8_t>(i + 1), now_ms, "finger detached");
+            }
+        } else if (!prev && next) {
+            if (!aux_inputs_[i]) left_home_switch_[i] = true;
+            if (emit_events) {
+                pushEvent(HandEventType::FINGER_PRESENCE, static_cast<uint8_t>(i + 1), now_ms, "finger attached");
+            }
+        }
+    }
+    if (gesture_playing_ && availableCount() == 0) {
+        gesture_playing_ = false;
+        std::memset(&active_gesture_, 0, sizeof(active_gesture_));
+    }
+}
+
+bool HandController::limitBlocksMove(uint8_t index, float target_deg) const {
+    if (index >= kCount || !limit_triggered_[index]) return false;
+    const float cur = fingers_[index].getPosition();
+    const float delta = target_deg - cur;
+    if (std::fabs(delta) <= 1e-4f) return false;
+    if (limit_hit_dir_[index] == 0) return true;
+    return (limit_hit_dir_[index] > 0 && delta > 1e-4f) ||
+           (limit_hit_dir_[index] < 0 && delta < -1e-4f);
+}
+
+int8_t HandController::inferLimitDirection(uint8_t index) const {
+    if (index >= kCount) return 0;
+    if (fingers_[index].isMoving()) {
+        const float delta = fingers_[index].getTarget() - fingers_[index].getPosition();
+        if (delta > 1e-4f) return 1;
+        if (delta < -1e-4f) return -1;
+    }
+    return last_motion_dir_[index];
+}
+
 void HandController::setAuxInput(uint8_t index, bool high) {
-    if (index < kCount) aux_inputs_[index] = high;
+    setAuxInput(index, high, last_now_ms_);
+}
+
+void HandController::setAuxInput(uint8_t index, bool high, uint32_t now_ms) {
+    if (index >= kCount) return;
+    const bool prev = aux_inputs_[index];
+    aux_inputs_[index] = high;
+    if (!configured_[index]) return;
+
+    if (finger_select_mode_ == FingerSelectMode::AUTO && high && !auto_attached_[index]) {
+        auto_attached_[index] = true;
+        left_home_switch_[index] = false;
+        limit_triggered_[index] = false;
+        limit_hit_dir_[index] = 0;
+        recomputeAvailability(now_ms, true);
+        return;
+    }
+
+    if (!high) {
+        left_home_switch_[index] = true;
+        if (limit_triggered_[index]) {
+            limit_triggered_[index] = false;
+            limit_hit_dir_[index] = 0;
+            pushEvent(HandEventType::LIMIT_CLEARED, static_cast<uint8_t>(index + 1), now_ms,
+                      "limit switch released");
+        }
+        return;
+    }
+
+    if (!prev && high && left_home_switch_[index] && available_[index]) {
+        const int8_t dir = inferLimitDirection(index);
+        fingers_[index].stop();
+        if (gesture_playing_) {
+            gesture_playing_ = false;
+            std::memset(&active_gesture_, 0, sizeof(active_gesture_));
+        }
+        limit_triggered_[index] = true;
+        limit_hit_dir_[index] = dir;
+        pushEvent(HandEventType::LIMIT_TRIGGERED, static_cast<uint8_t>(index + 1), now_ms,
+                  dir != 0 ? "limit switch triggered; motion stopped"
+                           : "limit switch triggered while idle");
+    }
 }
 
 void HandController::pushEvent(HandEventType type, uint8_t finger, uint32_t now_ms, const char* message) {

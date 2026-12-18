@@ -37,12 +37,18 @@ def default_mapping_path() -> Path:
     if env:
         return Path(env)
     # Source layout: digital_twin/ros2_bridge/modular_hand_bridge/joint_state_bridge.py
-    source_candidate = Path(__file__).resolve().parents[2] / "joint_mapping.yaml"
-    if source_candidate.is_file():
-        return source_candidate
+    twin_root = Path(__file__).resolve().parents[2]
+    for name in ("imported_joint_mapping.yaml", "joint_mapping.yaml"):
+        cand = twin_root / name
+        if cand.is_file():
+            return cand
     # Working directory layout.
-    cwd_candidate = Path.cwd() / "digital_twin" / "joint_mapping.yaml"
-    return cwd_candidate if cwd_candidate.is_file() else source_candidate
+    cwd_root = Path.cwd() / "digital_twin"
+    for name in ("imported_joint_mapping.yaml", "joint_mapping.yaml"):
+        cand = cwd_root / name
+        if cand.is_file():
+            return cand
+    return twin_root / "joint_mapping.yaml"
 
 
 class JointStateBridge(Node):

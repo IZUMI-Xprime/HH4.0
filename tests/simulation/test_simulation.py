@@ -429,3 +429,57 @@ def test_finger_health_monitor_flags():
     assert compute_finger_health(None)["summary"] == "no telemetry"
     t = {"estop": True, "fingers": [finger()]}
     assert compute_finger_health(t)["summary"] == "emergency stop latched"
+
+    # Detached channels must not raise false overload/disconnected flags.
+    detached = [finger(id=i + 1, available=False, enabled=False, fault=False, current=0.0) for i in range(5)]
+    dh = compute_finger_health({"estop": False, "fingers": detached})
+    assert dh["summary"] == "no attached fingers"
+    assert all(item["ok"] and item["flags"] == [] for item in dh["fingers"])
+
+
+def test_limit_switches_and_finger_selection_direct():
+    sim = make_hand()
+    sim.set_aux_input(1, True, 0)
+    sim.set_aux_input(3, True, 0)
+    r = sim.handle_command({"command": "RESCAN_FINGERS"}, 0)
+    assert r["ok"] and r["value"] == 2
+    assert sim.finger_select_mode == "auto"
+    assert [f.available for f in sim.fingers] == [True, False, True, False, False]
+
+    # Detached finger does not fault and rejects control with NOT_READY (once not in SAFE mode).
+    t = sim.telemetry(10)
+    assert t["finger_select_mode"] == "auto"
+    assert t["attached_fingers"] == 2
+    assert t["fingers"][1]["available"] is False
+    assert t["fingers"][1]["fault"] is False
+    assert t["fingers"][1]["calibration_status"] == "detached"
+    assert sim.handle_command({"command": "SET_MODE", "mode": "MANUAL"}, 20)["ok"]
+    assert sim.handle_command({"command": "ENABLE", "finger": 2}, 20)["code"] == "NOT_READY"
+
+    # Move off home switch, release to HIGH, then trip HIGH->LOW limit while moving.
+    assert sim.handle_command({"command": "ENABLE", "finger": 1}, 20)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 100.0}, 20)["ok"]
+    for step in range(10):
+        sim.tick(0.01, 30 + step * 10)
+    sim.set_aux_input(1, False, 150)
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 160.0}, 160)["ok"]
+    for step in range(5):
+        sim.tick(0.01, 170 + step * 10)
+    sim.set_aux_input(1, True, 230)
+    assert sim.fingers[0].limit_triggered is True
+    assert sim.fingers[0].limit_hit_dir == 1
+    assert not sim.fingers[0].moving
+
+    # Further forward move blocked with LIMIT_VIOLATION; reverse backoff allowed.
+    blocked = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 170.0}, 240)
+    assert not blocked["ok"] and blocked["code"] == "LIMIT_VIOLATION"
+    rev = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 5.0}, 250)
+    assert rev["ok"]
+    sim.set_aux_input(1, False, 260)
+    assert sim.fingers[0].limit_triggered is False
+
+    # Manual finger override & camera source blocking.
+    assert sim.handle_command({"command": "SET_FINGER_SELECTION", "fingers": [False, True, False, False, False], "source": "camera"}, 270)["code"] == "SOURCE_NOT_ALLOWED"
+    sel = sim.handle_command({"command": "SET_FINGER_SELECTION", "fingers": [False, True, False, False, False]}, 280)
+    assert sel["ok"] and sel["value"] == 1
+    assert [f.available for f in sim.fingers] == [False, True, False, False, False]

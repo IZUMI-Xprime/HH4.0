@@ -26,7 +26,7 @@ tracking:
   min_confidence: 0.40
   # -- 3D geometry & wrist/palm orientation checks ---------------------------
   use_world_landmarks: true # prefer 3D metric hand_world_landmarks when available
-  thumb_opposition_weight: 0.30  # blend of palm-plane thumb-tip (4->5/17) opposition
+  thumb_opposition_weight: 0.55  # blend of palm-plane thumb-tip (4->5/17) opposition
   max_wrist_tilt_deg: 80.0  # hold safe command only when near edge-on (>80 deg)
   min_palm_facing: 0.17     # min |palm_normal.z| before treating hand as edge-on
   min_palm_scale: 0.020     # min |landmark 9 - landmark 0| before treating as invalid
@@ -37,9 +37,9 @@ tracking:
   opencv_min_area: 2200     # minimum hand contour area in pixels
   # -- Command shaping -------------------------------------------------------
   sensitivity: 1.0          # 1.0 = calibrated full range; 0.5 = half range around mid
-  deadband: 0.02            # normalized units; changes smaller than this are ignored
-  smoothing_alpha: 0.35     # EMA weight of the newest valid sample (0..1)
-  max_rate_deg_s: 170.0     # servo command slew limit
+  deadband: 0.015           # normalized units; changes smaller than this are ignored
+  smoothing_alpha: 0.45     # EMA weight of the newest valid sample (0..1)
+  max_rate_deg_s: 220.0     # servo command slew limit
   command_rate_hz: 30       # maximum vision -> controller update rate
   loss_timeout_s: 0.35      # bridge brief dropouts without tripping watchdog
   recovery_frames: 2        # valid frames required before tracking resumes
@@ -65,8 +65,8 @@ calibration:
   # Fallback parameters used until a visual two-point calibration is saved.
   # Raw flexion is roughly 0 (straight) .. 1 (folded). [TODO] Recalibrate with
   # the actual camera, hand size and mounting position.
-  default_open:   [0.18, 0.10, 0.10, 0.10, 0.12]
-  default_closed: [0.62, 0.72, 0.72, 0.72, 0.66]
+  default_open:   [0.08, 0.06, 0.06, 0.06, 0.07]
+  default_closed: [0.85, 0.90, 0.90, 0.88, 0.85]
 
 transport:
   # backend = send SET_POSITIONS to the dashboard backend (recommended: the

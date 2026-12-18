@@ -118,6 +118,13 @@ void setup() {
     // generated until an operator selects a mode and enables the fingers.
     const bool all_ok = g_hand.begin(outputs, finger_config::kConfigs);
     (void)all_ok;
+    // Debounce initial limit-switch / presence inputs (active-LOW on I1..I5)
+    // and auto-detect attached fingers at boot.
+    delay(20);
+    for (uint8_t i = 0; i < hw::kFingerCount; ++i) {
+        g_hand.setAuxInput(i, digitalRead(hw::kInputGpio[i]) == LOW, 0);
+    }
+    g_hand.rescanFingers(CommandSource::SYSTEM, 0);
 
     g_comm.begin(millis());
 
@@ -140,11 +147,32 @@ void loop() {
         g_last_control_us = now_us;
         if (dt_s > 0.1f) dt_s = 0.1f;
 
+        static uint32_t last_change_ms[hw::kFingerCount]{};
+        static bool raw_last[hw::kFingerCount]{};
+        static bool stable_input[hw::kFingerCount]{};
+        static bool debounce_init = false;
+        if (!debounce_init) {
+            for (uint8_t i = 0; i < hw::kFingerCount; ++i) {
+                const bool active = digitalRead(hw::kInputGpio[i]) == LOW;
+                raw_last[i] = active;
+                stable_input[i] = active;
+                last_change_ms[i] = now_ms;
+            }
+            debounce_init = true;
+        }
         uint16_t raw_adc[hw::kFingerCount];
         for (uint8_t i = 0; i < hw::kFingerCount; ++i) {
             raw_adc[i] = g_adc.readRaw(static_cast<uint8_t>(hw::kCurrentSenseGpio[i]));
-            // Active-low inputs: pressed pulls the net to GND.
-            g_hand.setAuxInput(i, digitalRead(hw::kInputGpio[i]) == LOW);
+            // Active-low inputs: pressed pulls the net to GND (20 ms software debounce).
+            const bool active = digitalRead(hw::kInputGpio[i]) == LOW;
+            if (active != raw_last[i]) {
+                raw_last[i] = active;
+                last_change_ms[i] = now_ms;
+            } else if (active != stable_input[i] &&
+                       static_cast<uint32_t>(now_ms - last_change_ms[i]) >= 20u) {
+                stable_input[i] = active;
+            }
+            g_hand.setAuxInput(i, stable_input[i], now_ms);
         }
         g_hand.update(dt_s, raw_adc, now_ms);
     }

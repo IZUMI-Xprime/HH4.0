@@ -47,6 +47,8 @@
     lastBannerSignature: "",
     eventCount: 0,
     lastMode: null,
+    fingerSelectMode: "auto",
+    manualSelection: [true, true, true, true, true],
   };
 
   /* ---------------------------------------------------------------------
@@ -113,10 +115,18 @@
       const behavior = t.camera_loss_behavior === "stop" ? "motion was stopped" : "holding the last commanded position";
       items.push([`<strong>Camera link lost</strong> No camera update within the watchdog window, so the hand is ${behavior}.`, "warn"]);
     }
-    const faultFingers = t && t.fingers ? t.fingers.filter((f) => f.fault) : [];
+    const faultFingers = t && t.fingers ? t.fingers.filter((f) => f.fault && f.available !== false) : [];
     if (faultFingers.length) {
       const names = faultFingers.map((f) => `S${f.id} ${f.name}`).join(", ");
       items.push([`<strong>Overcurrent stop</strong> ${escapeHtml(names)} stopped. Other fingers still work.`, "warn"]);
+    }
+    const limitFingers = t && t.fingers ? t.fingers.filter((f) => f.available !== false && f.limit_triggered) : [];
+    if (limitFingers.length) {
+      const names = limitFingers.map((f) => {
+        const dir = f.limit_direction > 0 ? " (+dir blocked)" : f.limit_direction < 0 ? " (-dir blocked)" : " (held LOW)";
+        return `S${f.id} ${f.name}${dir}`;
+      }).join(", ");
+      items.push([`<strong>Limit switch triggered</strong> ${escapeHtml(names)}. Reverse away from the switch or release it to resume.`, "warn"]);
     }
     if (state.sim) {
       items.push(["<strong>SIMULATED: TRUE</strong> Positions, currents, and contact states come from software simulation, not physical hardware.", "sim"]);
@@ -309,10 +319,13 @@
     const text = `${finger}${name}: ${message}`.trim();
     let level = "";
     if (["estop", "finger_fault"].includes(name)) level = "err";
-    else if (["finger_warning", "camera_link_lost", "contact_on"].includes(name)) level = "warn";
-    else if (["camera_link_restored", "estop_cleared", "gesture_finished", "contact_off", "mode_change"].includes(name)) level = "ok";
+    else if (["finger_warning", "camera_link_lost", "contact_on", "limit_triggered"].includes(name)) level = "warn";
+    else if (["camera_link_restored", "estop_cleared", "gesture_finished", "contact_off", "mode_change", "limit_cleared", "finger_presence"].includes(name)) level = "ok";
     addEventLine(text, level);
     if (name === "finger_fault") toast("FINGER FAULT", text, "error", 5500);
+    if (name === "limit_triggered") toast("LIMIT SWITCH", text, "warn", 4500);
+    if (name === "limit_cleared") toast("LIMIT CLEARED", text, "ok", 2500);
+    if (name === "finger_presence") toast("FINGER DETECTION", message, "info", 2800);
     if (name === "camera_link_lost") toast("CAMERA LINK LOST", message, "warn", 5000);
     if (name === "camera_link_restored") toast("CAMERA LINK RESTORED", message, "ok");
     if (name === "estop") toast("EMERGENCY STOP", text, "error", 5500);
@@ -409,15 +422,43 @@
     state.selectedGrip = activeGrip;
     $$("#grip-segmented button").forEach((btn) => btn.classList.toggle("active", btn.dataset.grip === state.selectedGrip));
 
-    const enabled = fingers.filter((f) => f.enabled && !f.relaxed).length;
-    const contacts = fingers.filter((f) => f.contact_detected).length;
-    const faults = fingers.filter((f) => f.fault).length;
+    const selectMode = t.finger_select_mode === "manual" ? "manual" : "auto";
+    state.fingerSelectMode = selectMode;
+    $$("#finger-mode-segmented button").forEach((btn) => btn.classList.toggle("active", btn.dataset.fingerMode === selectMode));
+    const rescanBtn = $("#btn-rescan-fingers");
+    if (rescanBtn) rescanBtn.classList.toggle("hidden", selectMode !== "auto");
+    const togglesBar = $("#manual-finger-toggles");
+    if (togglesBar) togglesBar.classList.toggle("hidden", selectMode !== "manual");
+    $$("#manual-finger-toggles button").forEach((btn) => {
+      const idx = Number(btn.dataset.fingerSlot) - 1;
+      const f = fingers[idx];
+      const selected = f ? (typeof f.selected === "boolean" ? f.selected : f.available !== false) : state.manualSelection[idx];
+      const swLow = Boolean(f && f.limit_switch);
+      state.manualSelection[idx] = Boolean(selected);
+      btn.classList.toggle("active", Boolean(selected));
+      btn.classList.toggle("has-switch", swLow);
+    });
+
+    const availableFingers = fingers.filter((f) => f.available !== false);
+    const attachedTotal = fingers.length ? availableFingers.length : 0;
+    const enabled = availableFingers.filter((f) => f.enabled && !f.relaxed).length;
+    const contacts = availableFingers.filter((f) => f.contact_detected).length;
+    const faults = availableFingers.filter((f) => f.fault).length;
+    const grid = $("#finger-grid");
+    const emptyNotice = $("#empty-fingers-notice");
+    if (grid) {
+      grid.style.setProperty("--visible-fingers", String(Math.max(1, attachedTotal || 5)));
+      grid.classList.toggle("hidden", fingers.length > 0 && attachedTotal === 0);
+    }
+    if (emptyNotice) {
+      emptyNotice.classList.toggle("hidden", !(fingers.length > 0 && attachedTotal === 0));
+    }
     const summaryEnabled = $("#summary-enabled");
     const summaryContact = $("#summary-contact");
     const summaryFaults = $("#summary-faults");
     if (summaryEnabled) {
-      summaryEnabled.textContent = `${enabled} / 5`;
-      summaryEnabled.className = `summary-value ${enabled === 5 ? "good" : enabled > 0 ? "warn" : ""}`;
+      summaryEnabled.textContent = `${enabled} / ${fingers.length ? attachedTotal : 0}`;
+      summaryEnabled.className = `summary-value ${attachedTotal > 0 && enabled === attachedTotal ? "good" : enabled > 0 ? "warn" : ""}`;
     }
     if (summaryContact) {
       summaryContact.textContent = String(contacts);
@@ -528,6 +569,7 @@
         <div class="load-meter"><span class="load-label">LOAD EST</span><div class="meter"><span class="fill" data-role="load-fill"></span></div><span class="load-label" data-role="load-pct">0%</span></div>
         <div class="contact-row">
           <span class="contact-pill" data-role="contact"><i class="led"></i>CONTACT</span>
+          <span class="contact-pill limit" data-role="limit-pill"><i class="led"></i>SW HIGH</span>
           <span class="contact-pill fault" data-role="fault-pill"><i class="led"></i>FAULT</span>
           <span class="contact-pill" data-role="warn-pill"><i class="led"></i>OC WARN</span>
           <span class="contact-pill cal" data-role="cal-pill"><i class="led"></i>CAL</span>
@@ -745,6 +787,9 @@
   function updateFingerCard(cs, f, t, health) {
     const { refs, el } = cs;
     cs.last = f;
+    const available = f.available !== false;
+    el.classList.toggle("hidden", !available);
+    if (!available) return;
     const min = Number(f.min_angle ?? cs.config.min);
     const max = Number(f.max_angle ?? cs.config.max);
     cs.config = { min, max, open: Number(f.open_angle ?? cs.config.open), closed: Number(f.closed_angle ?? cs.config.closed) };
@@ -816,6 +861,22 @@
     refs["load-pct"].textContent = `${Math.round(load * 100)}%`;
 
     refs.contact.classList.toggle("on", Boolean(f.contact_detected));
+    const swLow = Boolean(f.limit_switch);
+    const limitTripped = Boolean(f.limit_triggered);
+    const limitDir = Number(f.limit_direction || 0);
+    el.classList.toggle("is-limit", limitTripped);
+    const limitPill = refs["limit-pill"];
+    if (limitPill) {
+      limitPill.classList.toggle("home", swLow && !limitTripped);
+      limitPill.classList.toggle("trip", limitTripped);
+      let lbl = "SW HIGH";
+      if (limitTripped) {
+        lbl = limitDir > 0 ? "LIM +" : limitDir < 0 ? "LIM -" : "LIM HOLD";
+      } else if (swLow) {
+        lbl = "HOME LOW";
+      }
+      limitPill.innerHTML = `<i class="led"></i>${lbl}`;
+    }
     refs["fault-pill"].classList.toggle("on", fault);
     refs["warn-pill"].classList.toggle("on", warn);
     refs["cal-pill"].classList.toggle("on", Boolean(f.calibrated));
@@ -1053,6 +1114,42 @@
         addEventLine(`camera loss behavior -> ${behavior}`, "ok");
         toast("SAFE BEHAVIOR", behavior === "stop" ? "On camera loss, motion will stop immediately." : "On camera loss, the last commanded position is held.", "ok");
       }
+    });
+
+    $$("#finger-mode-segmented button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.fingerMode;
+        const res = await sendCommand({ command: "SET_FINGER_MODE", mode, source: "manual" });
+        if (res && res.ok) {
+          addEventLine(`finger detection -> ${mode}`, "ok");
+        }
+      });
+    });
+
+    const rescanBtn = $("#btn-rescan-fingers");
+    if (rescanBtn) {
+      rescanBtn.addEventListener("click", async () => {
+        const res = await sendCommand({ command: "RESCAN_FINGERS", source: "manual" });
+        if (res && res.ok) {
+          addEventLine(`finger rescan complete (${Math.round(Number(res.value || 0))}/5 attached)`, "ok");
+        }
+      });
+    }
+
+    $$("#manual-finger-toggles button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const slot = Number(btn.dataset.fingerSlot) - 1;
+        const t = state.telemetry;
+        const current = [0, 1, 2, 3, 4].map((i) => {
+          const f = t && Array.isArray(t.fingers) ? t.fingers[i] : null;
+          return f ? (typeof f.selected === "boolean" ? f.selected : f.available !== false) : state.manualSelection[i];
+        });
+        current[slot] = !current[slot];
+        const res = await sendCommand({ command: "SET_FINGER_SELECTION", fingers: current, source: "manual" });
+        if (res && res.ok) {
+          addEventLine(`manual fingers updated (${current.filter(Boolean).length}/5 selected)`, "ok");
+        }
+      });
     });
 
     $$("[data-global]").forEach((btn) => {
@@ -1485,7 +1582,10 @@
     const cards = Array.from(grid.children);
     const flexions = Array.isArray(st.flexions) ? st.flexions : null;
     const tips = Array.isArray(st.tips) ? st.tips : null;
+    const tFingers = state.telemetry && Array.isArray(state.telemetry.fingers) ? state.telemetry.fingers : [];
     cards.forEach((card, i) => {
+      const f = tFingers[i];
+      card.classList.toggle("hidden", Boolean(f && f.available === false));
       const isPointing = st.pose === "POINTING" && i === 1;
       card.classList.toggle("pointing", isPointing);
       const pctEl = card.querySelector(".cam-tip-pct");
@@ -1641,6 +1741,7 @@
     for (const f of t.fingers) {
       const row = state.calibrationRows.get(Number(f.id));
       if (!row) continue;
+      row.row.classList.toggle("hidden", f.available === false);
       const calibrated = Boolean(f.calibrated);
       const status = row.refs["cal-status"];
       status.textContent = `${calibrated ? "CALIBRATED" : "UNCALIBRATED"} · open ${fmt(f.open_angle, 1)}° / closed ${fmt(f.closed_angle, 1)}°`;

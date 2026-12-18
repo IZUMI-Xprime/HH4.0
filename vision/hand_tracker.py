@@ -864,8 +864,8 @@ class HandTracker:
 
             # Draw pointing reticle and ray when index finger is pointing.
             if flexions is not None and len(flexions) == 5 and len(pts) >= 9:
-                idx_open = float(flexions[1]) < 0.35
-                others_closed = float(flexions[2]) > 0.45 and float(flexions[3]) > 0.45 and float(flexions[4]) > 0.45
+                idx_open = float(flexions[1]) < 0.30
+                others_closed = float(flexions[2]) > 0.50 and float(flexions[3]) > 0.50 and float(flexions[4]) > 0.50
                 if idx_open and others_closed:
                     bx, by = pts[5]
                     tx, ty = pts[8]

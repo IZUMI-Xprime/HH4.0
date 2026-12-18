@@ -96,6 +96,9 @@ Angles are degrees in the servo's calibrated range. Fingers are `1..5`
 | `EMERGENCY_STOP` / `ESTOP` | `reason?` | Highest-priority latch. |
 | `CLEAR_ESTOP` | `source` | Manual only; requires no latched finger faults. |
 | `SET_MODE` | `mode`, `source?` | Select operating mode. |
+| `SET_FINGER_MODE` | `mode`: `auto`\|`manual`, `source?` | Switch between automatic limit-switch attachment detection and manual finger selection. |
+| `SET_FINGER_SELECTION` | `fingers`: 5 booleans, `source?` | Manually enable visibility/control per finger (`[bool×5]`) and switch to `manual` finger mode. |
+| `RESCAN_FINGERS` | `source?` | Re-scan `I1..I5` (`LOW` = attached at home) and switch to `auto` finger mode. |
 | `SET_SAFE_BEHAVIOR` | `behavior`: `hold`\|`stop` | Camera link-loss behavior. |
 | `SET_POSITION` | `finger`, `position` | Move one finger; out-of-range rejected. |
 | `SET_POSITIONS` | `positions`: 5 numbers | Atomic five-finger move; one bad value rejects all. |
@@ -135,15 +138,18 @@ Top level:
 
 `protocol`, `firmware`, `board`, `mcu`, `simulated`, `timestamp_ms`, `mode`,
 `estop`, `estop_reason`, `camera_link_lost`, `camera_loss_behavior`,
-`gesture_playing`, `active_gesture`, `configured_fingers`,
+`gesture_playing`, `active_gesture`, `finger_select_mode` (`"auto"`\|`"manual"`),
+`attached_fingers`, `configured_fingers`,
 `position_feedback_available` (always `false`), `position_feedback_source`
-(`"none"`), `inputs` (5 booleans), `fingers` (5 objects).
+(`"none"`), `inputs` (5 booleans, `true` when `I1..I5` active-LOW), `fingers` (5 objects).
 
 Per finger:
 
-- Identity/state: `id`, `name`, `available`, `enabled`, `relaxed`, `fault`,
-  `fault_code`, `calibrated`, `open_calibrated`, `closed_calibrated`,
-  `baseline_calibrated`, `contact_detected`, `overcurrent_warning`, `moving`.
+- Identity/state: `id`, `name`, `configured`, `attached`, `selected`, `available`,
+  `enabled`, `relaxed`, `fault`, `fault_code`, `calibrated`, `open_calibrated`,
+  `closed_calibrated`, `baseline_calibrated`, `contact_detected`,
+  `overcurrent_warning`, `limit_switch`, `limit_triggered`, `limit_direction`,
+  `moving`.
 - Position (open-loop): `commanded_position`, `estimated_position`,
   `target_position`, `position_feedback` (`"open_loop_trajectory"`).
   `commanded_position` and `estimated_position` are the trajectory reference,

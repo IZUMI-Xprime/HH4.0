@@ -223,7 +223,9 @@ void Communication::sendTelemetry(uint32_t now_ms) {
     out["camera_loss_behavior"] = hand_.cameraLossBehavior() == CameraLossBehavior::STOP_MOTION ? "stop" : "hold";
     out["gesture_playing"] = hand_.gesturePlaying();
     out["active_gesture"] = hand_.activeGestureName();
-    out["configured_fingers"] = hand_.availableCount();
+    out["finger_select_mode"] = toString(hand_.fingerSelectMode());
+    out["attached_fingers"] = hand_.availableCount();
+    out["configured_fingers"] = hand_.configuredCount();
     out["position_feedback_available"] = false;  // open-loop hobby servos; no position encoder
     out["position_feedback_source"] = "none";
 
@@ -235,27 +237,43 @@ void Communication::sendTelemetry(uint32_t now_ms) {
         JsonObject f = fingers.add<JsonObject>();
         if (!hand_.fingerAvailable(i)) {
             const FingerConfig* c = hand_.config(i);
+            const bool cfg_ok = hand_.fingerConfigured(i);
             f["id"] = static_cast<uint8_t>(i + 1);
             f["name"] = c != nullptr && c->name != nullptr ? c->name : "Unavailable";
+            f["configured"] = cfg_ok;
+            f["attached"] = hand_.autoAttached(i);
+            f["selected"] = hand_.manualSelected(i);
             f["available"] = false;
             f["enabled"] = false;
-            f["fault"] = true;
-            f["fault_code"] = "NOT_READY";
-            f["calibration_status"] = "unavailable";
+            f["relaxed"] = true;
+            f["fault"] = !cfg_ok;
+            f["fault_code"] = cfg_ok ? "NONE" : "NOT_READY";
+            f["calibration_status"] = cfg_ok ? "detached" : "unavailable";
             f["calibrated"] = false;
             f["contact_detected"] = false;
             f["overcurrent_warning"] = false;
+            f["limit_switch"] = hand_.auxInput(i);
+            f["limit_triggered"] = false;
+            f["limit_direction"] = 0;
             f["commanded_position"] = 0.0f;
             f["estimated_position"] = 0.0f;
             f["target_position"] = 0.0f;
             f["current"] = 0.0f;
             f["estimated_force_n"] = nullptr;
+            if (c != nullptr) {
+                f["servo_gpio"] = c->servo_gpio;
+                f["current_gpio"] = c->current_adc_gpio;
+                f["input_gpio"] = c->input_gpio;
+            }
             continue;
         }
         const FingerStatus s = hand_.finger(i).getStatus();
         const FingerConfig* c = hand_.config(i);
         f["id"] = s.id;
         f["name"] = s.name;
+        f["configured"] = true;
+        f["attached"] = hand_.autoAttached(i);
+        f["selected"] = hand_.manualSelected(i);
         f["available"] = true;
         f["enabled"] = s.enabled;
         f["relaxed"] = s.relaxed;
@@ -268,6 +286,9 @@ void Communication::sendTelemetry(uint32_t now_ms) {
         f["baseline_calibrated"] = s.baseline_calibrated;
         f["contact_detected"] = s.contact;
         f["overcurrent_warning"] = s.warning;
+        f["limit_switch"] = hand_.auxInput(i);
+        f["limit_triggered"] = hand_.limitTriggered(i);
+        f["limit_direction"] = hand_.limitHitDirection(i);
         f["moving"] = s.moving;
 
         // "commanded_position" is the live trajectory reference sent to PWM.
@@ -324,6 +345,9 @@ void Communication::emitEvents(uint32_t now_ms) {
             case HandEventType::MODE_CHANGE: name = "mode_change"; break;
             case HandEventType::GESTURE_STARTED: name = "gesture_started"; break;
             case HandEventType::GESTURE_FINISHED: name = "gesture_finished"; break;
+            case HandEventType::LIMIT_TRIGGERED: name = "limit_triggered"; break;
+            case HandEventType::LIMIT_CLEARED: name = "limit_cleared"; break;
+            case HandEventType::FINGER_PRESENCE: name = "finger_presence"; break;
         }
         JsonDocument out;
         out["type"] = "event";
@@ -346,6 +370,8 @@ void Communication::sendConfig(long id, bool has_id) {
     out["board"] = hw::kBoard;
     out["board_revision"] = hw::kBoardRevision;
     out["finger_count"] = hw::kFingerCount;
+    out["finger_select_mode"] = toString(hand_.fingerSelectMode());
+    out["attached_fingers"] = hand_.availableCount();
     out["simulated"] = static_cast<bool>(HAND_SIMULATED);
 
     JsonObject adc = out["adc"].to<JsonObject>();
@@ -493,6 +519,38 @@ void Communication::handleRequest(const char* line, uint32_t now_ms) {
             return;
         }
         sendResult(id, has_id, command, hand_.setMode(mode, source, now_ms));
+        return;
+    }
+    if (std::strcmp(command, "SET_FINGER_MODE") == 0) {
+        const char* mode_text = nullptr;
+        FingerSelectMode fmode;
+        if (!readString(obj, "mode", mode_text) || !parseFingerSelectMode(mode_text, fmode)) {
+            sendError(id, has_id, command, "INVALID_ARGUMENT", "mode must be auto or manual");
+            return;
+        }
+        sendResult(id, has_id, command, hand_.setFingerSelectMode(fmode, source, now_ms));
+        return;
+    }
+    if (std::strcmp(command, "SET_FINGER_SELECTION") == 0) {
+        JsonArrayConst arr = obj["fingers"].as<JsonArrayConst>();
+        if (arr.isNull() || arr.size() != hw::kFingerCount) {
+            sendError(id, has_id, command, "INVALID_ARGUMENT", "fingers must be an array of 5 booleans");
+            return;
+        }
+        bool selected[hw::kFingerCount]{};
+        uint8_t i = 0;
+        for (JsonVariantConst v : arr) {
+            if (!v.is<bool>()) {
+                sendError(id, has_id, command, "INVALID_ARGUMENT", "fingers must contain only booleans");
+                return;
+            }
+            selected[i++] = v.as<bool>();
+        }
+        sendResult(id, has_id, command, hand_.setFingerSelection(selected, source, now_ms));
+        return;
+    }
+    if (std::strcmp(command, "RESCAN_FINGERS") == 0) {
+        sendResult(id, has_id, command, hand_.rescanFingers(source, now_ms));
         return;
     }
     if (std::strcmp(command, "SET_SAFE_BEHAVIOR") == 0) {

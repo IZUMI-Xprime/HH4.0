@@ -33,10 +33,21 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 BACKEND_DIR = Path(__file__).resolve().parent
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (BACKEND_DIR, REPO_ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from device import DeviceManager, DeviceSettings, error_response  # noqa: E402
+from digital_twin.urdf_importer import (  # noqa: E402
+    UrdfImportError,
+    active_mapping_path,
+    active_urdf_path,
+    decode_meshes_payload,
+    import_urdf_bundle,
+    parse_urdf_summary,
+    reset_imported_urdf,
+)
 from persistence import (  # noqa: E402
     BUILTIN_NAMES,
     POSE_NAME_RE,
@@ -46,7 +57,6 @@ from persistence import (  # noqa: E402
     utc_now,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 VISION_ALLOWED_COMMANDS = {"SET_POSITIONS", "STOP", "EMERGENCY_STOP", "PING"}
 MAX_WS_MESSAGE_BYTES = 65536
 MAX_VISION_WS_BYTES = 262144
@@ -210,15 +220,84 @@ def make_app(settings: BackendSettings) -> FastAPI:
 
     @app.get("/api/twin/mapping")
     async def api_twin_mapping() -> Dict[str, Any]:
-        mapping_path = Path(settings.twin_dir) / "joint_mapping.yaml"
+        twin_dir = Path(settings.twin_dir)
+        mapping_path = active_mapping_path(twin_dir)
         mapping = load_yaml(mapping_path)
         if not mapping:
             raise HTTPException(status_code=404, detail="digital_twin/joint_mapping.yaml not found or invalid")
+        urdf_file, imported = active_urdf_path(twin_dir)
+        summary = None
+        if urdf_file.is_file():
+            meshes_dir = twin_dir / "robot_description" / ("imported/meshes" if imported else "meshes")
+            avail = [p.name for p in meshes_dir.iterdir() if p.is_file()] if meshes_dir.is_dir() else []
+            url_prefix = "/twin/description/imported/meshes" if imported else "/twin/description/meshes"
+            summary = parse_urdf_summary(
+                urdf_file.read_text(encoding="utf-8"),
+                available_meshes=avail,
+                url_prefix=url_prefix,
+                fallback_mesh_dir=twin_dir / "robot_description" / "meshes",
+            )
         return {
             "mapping": mapping,
             "source": str(mapping_path),
             "simulated": app.state.device.simulated,
+            "imported": imported,
+            "urdf_url": "/twin/description/imported/active.urdf" if imported else "/twin/description/urdf/modular_hand.urdf",
+            "summary": summary,
         }
+
+    @app.get("/api/twin/urdf")
+    async def api_twin_urdf() -> Dict[str, Any]:
+        twin_dir = Path(settings.twin_dir)
+        mapping_path = active_mapping_path(twin_dir)
+        mapping = load_yaml(mapping_path)
+        urdf_file, imported = active_urdf_path(twin_dir)
+        if not urdf_file.is_file():
+            raise HTTPException(status_code=404, detail="active URDF file not found")
+        xml_text = urdf_file.read_text(encoding="utf-8")
+        meshes_dir = twin_dir / "robot_description" / ("imported/meshes" if imported else "meshes")
+        avail = [p.name for p in meshes_dir.iterdir() if p.is_file()] if meshes_dir.is_dir() else []
+        url_prefix = "/twin/description/imported/meshes" if imported else "/twin/description/meshes"
+        summary = parse_urdf_summary(
+            xml_text,
+            available_meshes=avail,
+            url_prefix=url_prefix,
+            fallback_mesh_dir=twin_dir / "robot_description" / "meshes",
+        )
+        return {
+            "imported": imported,
+            "urdf_url": "/twin/description/imported/active.urdf" if imported else "/twin/description/urdf/modular_hand.urdf",
+            "xml": xml_text,
+            "summary": summary,
+            "mapping": mapping,
+        }
+
+    @app.post("/api/twin/import")
+    async def api_twin_import(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("urdf_xml"), str):
+            raise HTTPException(status_code=400, detail="body must contain 'urdf_xml' string")
+        try:
+            meshes = decode_meshes_payload(payload.get("meshes"))
+            mapping_yaml = payload.get("mapping_yaml")
+            if mapping_yaml is not None and not isinstance(mapping_yaml, str):
+                raise UrdfImportError("mapping_yaml must be a string")
+            res = import_urdf_bundle(
+                payload["urdf_xml"],
+                meshes=meshes,
+                mapping_yaml_text=mapping_yaml,
+                twin_dir=Path(settings.twin_dir),
+            )
+            app.state.logger.log({"kind": "twin_urdf_imported", "robot": res["summary"]["robot_name"],
+                                  "joints": res["summary"]["movable_joint_count"]})
+            return res
+        except UrdfImportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/twin/reset")
+    async def api_twin_reset() -> Dict[str, Any]:
+        res = reset_imported_urdf(Path(settings.twin_dir))
+        app.state.logger.log({"kind": "twin_urdf_reset"})
+        return res
 
     @app.post("/api/command")
     async def api_command(payload: Dict[str, Any]) -> JSONResponse:
@@ -529,7 +608,10 @@ def make_app(settings: BackendSettings) -> FastAPI:
         finally:
             twin_clients.discard(ws)
 
-    # Static assets: digital twin browser viewer and main frontend.
+    # Static assets: URDF/meshes description, digital twin viewer, and main frontend.
+    twin_desc = Path(settings.twin_dir) / "robot_description"
+    if twin_desc.exists():
+        app.mount("/twin/description", StaticFiles(directory=str(twin_desc)), name="twin_description")
     twin_visual = Path(settings.twin_dir) / "visualization"
     if twin_visual.exists():
         app.mount("/twin", StaticFiles(directory=str(twin_visual), html=True), name="twin")

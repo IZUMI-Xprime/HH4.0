@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Robotic hand · Digital twin</title>
-  <link rel="stylesheet" href="styles.css?v=2">
+  <link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
-  <canvas id="twin-canvas" aria-label="Placeholder 3D model of the five-finger hand"></canvas>
+  <canvas id="twin-canvas" aria-label="3D URDF model of the five-finger hand"></canvas>
 
   <header class="topbar">
     <div class="brand">
       <div class="brand-title">Digital twin</div>
-      <div class="brand-sub">Read-only placeholder model</div>
+      <div id="brand-sub" class="brand-sub">Read-only URDF model</div>
     </div>
     <div class="chips" aria-live="polite">
       <span class="chip" id="conn-chip" data-state="connecting">Connecting</span>
@@ -38,10 +38,25 @@
   </aside>
 
   <aside class="panel info-panel" aria-label="Model information">
-    <div class="placeholder-card">
-      <div class="placeholder-title">Placeholder model</div>
-      <p>This view draws a temporary model with simple boxes. It is <strong>not</strong> the mechanical CAD model.</p>
-      <p>For the real robot, replace <code>robot_description/urdf/modular_hand.urdf</code>, update <code>joint_mapping.yaml</code>, and use the ROS 2 bridge with RViz2.</p>
+    <div id="placeholder-card" class="placeholder-card">
+      <div id="model-badge-title" class="placeholder-title">Placeholder model</div>
+      <p id="model-badge-desc">This view draws the temporary box URDF (<code>modular_hand.urdf</code>). Import your real CAD <code>.urdf</code> and meshes below to render it directly here.</p>
+    </div>
+
+    <div class="import-block">
+      <h3>Import URDF Model</h3>
+      <input id="urdf-file-input" type="file" accept=".urdf,.xml" class="hidden">
+      <input id="mesh-files-input" type="file" accept=".stl,.STL,.obj,.OBJ,.dae,.mtl" multiple class="hidden">
+      <div class="import-btn-row">
+        <button id="btn-pick-urdf" type="button" class="btn-twin">1. URDF file</button>
+        <button id="btn-pick-meshes" type="button" class="btn-twin">2. Meshes (.stl/.obj)</button>
+      </div>
+      <div id="import-files-note" class="import-note">No files selected yet.</div>
+      <div class="import-btn-row">
+        <button id="btn-import-urdf" type="button" class="btn-twin btn-twin-primary" disabled>Import &amp; Render</button>
+        <button id="btn-reset-urdf" type="button" class="btn-twin">Reset</button>
+      </div>
+      <div id="import-status" class="import-status"></div>
     </div>
 
     <div class="legend-block">
@@ -53,8 +68,11 @@
     </div>
 
     <div class="meta-block">
+      <div class="meta-row"><span>Robot</span><span id="urdf-robot">—</span></div>
       <div class="meta-row"><span>Joint map</span><span id="mapping-source">joint_mapping.yaml</span></div>
       <div class="meta-row"><span>URDF</span><span id="urdf-source">modular_hand.urdf</span></div>
+      <div class="meta-row"><span>Links / Joints</span><span id="urdf-counts">—</span></div>
+      <div class="meta-row"><span>Meshes</span><span id="urdf-meshes">primitive boxes</span></div>
       <div class="meta-row"><span>Telemetry feed</span><span>/ws/twin</span></div>
       <div class="meta-row"><span>Last update</span><span id="last-update">—</span></div>
     </div>
@@ -65,6 +83,6 @@
   <div id="fatal" class="fatal hidden" role="alert"></div>
 
   <script src="three.min.js"></script>
-  <script src="twin.js?v=2"></script>
+  <script src="twin.js?v=3"></script>
 </body>
 </html>

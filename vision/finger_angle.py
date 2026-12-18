@@ -56,7 +56,18 @@ _WEIGHTS = {
     "little": (0.25, 0.40, 0.35),
 }
 
-DEFAULT_THUMB_OPPOSITION_WEIGHT = 0.30
+DEFAULT_THUMB_OPPOSITION_WEIGHT = 0.55
+
+# Anatomical flexion spans (degrees from straight 180 deg) for realistic 0..1 scaling.
+_MCP_FLEX_SPAN_DEG = 90.0
+_PIP_FLEX_SPAN_DEG = 100.0
+_DIP_FLEX_SPAN_DEG = 85.0
+_THUMB_CMC_BASE_DEG = 168.0
+_THUMB_CMC_SPAN_DEG = 50.0
+_THUMB_MCP_BASE_DEG = 175.0
+_THUMB_MCP_SPAN_DEG = 55.0
+_THUMB_IP_BASE_DEG = 175.0
+_THUMB_IP_SPAN_DEG = 65.0
 
 
 @dataclass
@@ -126,12 +137,13 @@ def compute_wrist_frame(
     min_palm_facing: float = 0.35,
     min_palm_scale: float = 0.025,
     min_landmark_visibility: float = 0.40,
+    mirrored: bool = False,
 ) -> WristFrame:
     """Build local 3D wrist/palm reference frame from wrist 0 and knuckles 5, 9, 13, 17.
 
     Axes:
       * Forward axis (Y): 0 -> 9
-      * Lateral axis (X): 5 -> 17 (sign-adjusted for handedness, orthogonalized to Y)
+      * Lateral axis (X): 5 -> 17 (adjusted for handedness + selfie mirror, orthogonalized to Y)
       * Palm normal  (Z): X x Y
     """
     pts = _as_points(landmarks)
@@ -142,10 +154,9 @@ def compute_wrist_frame(
     y_vec = pts[9] - pts[0]
     palm_scale = float(np.linalg.norm(y_vec))
 
-    # Sign-adjust 5 -> 17 so X consistently runs radial -> ulnar for both hands.
-    hand_sign = -1.0 if str(handedness).strip().lower() == "left" else 1.0
-    x_raw = (pts[17] - pts[5]) * hand_sign
-    knuckle_span = float(np.linalg.norm(x_raw))
+    # Raw radial -> ulnar vector (Index 5 -> Pinky 17) is geometrically invariant across hands.
+    ulnar_raw = pts[17] - pts[5]
+    knuckle_span = float(np.linalg.norm(ulnar_raw))
 
     if palm_scale < 1e-6 or knuckle_span < 1e-6:
         return WristFrame(
@@ -167,9 +178,9 @@ def compute_wrist_frame(
         )
 
     y_axis = y_vec / palm_scale
-    x_ortho = x_raw - float(np.dot(x_raw, y_axis)) * y_axis
-    x_norm = float(np.linalg.norm(x_ortho))
-    if x_norm < 1e-6:
+    ulnar_ortho = ulnar_raw - float(np.dot(ulnar_raw, y_axis)) * y_axis
+    u_norm = float(np.linalg.norm(ulnar_ortho))
+    if u_norm < 1e-6:
         return WristFrame(
             origin=origin,
             x_axis=np.array([1.0, 0.0, 0.0]),
@@ -188,7 +199,12 @@ def compute_wrist_frame(
             valid=False,
         )
 
-    x_axis = x_ortho / x_norm
+    u_ulnar = ulnar_ortho / u_norm
+    # Mirror reflection swaps optical chirality relative to un-mirrored camera frames.
+    hand_sign = -1.0 if str(handedness).strip().lower() == "left" else 1.0
+    if mirrored:
+        hand_sign = -hand_sign
+    x_axis = u_ulnar * hand_sign
     z_raw = np.cross(x_axis, y_axis)
     z_norm = float(np.linalg.norm(z_raw))
     if z_norm < 1e-6:
@@ -279,31 +295,45 @@ def compute_wrist_frame(
     )
 
 
+def _radial_to_ulnar_axis(pts: np.ndarray, y_axis: np.ndarray) -> Optional[np.ndarray]:
+    """Return unit vector from Index MCP (5) toward Pinky MCP (17) orthogonalized to y_axis."""
+    raw = pts[17] - pts[5]
+    ortho = raw - float(np.dot(raw, y_axis)) * y_axis
+    norm = float(np.linalg.norm(ortho))
+    if norm < 1e-6:
+        return None
+    return ortho / norm
+
+
 def _thumb_opposition(pts: np.ndarray, frame: WristFrame) -> float:
-    """Compute thumb-tip (4) opposition projected onto palm plane toward 5/17."""
+    """Compute chirality-invariant thumb-tip (4) opposition projected onto palm plane toward 5/17."""
     if not frame.valid or frame.knuckle_span < 1e-6:
         return 0.0
 
-    # Project vector from index MCP (5) to thumb tip (4) onto palm plane (X, Y).
+    # Use direct Index(5) -> Pinky(17) direction so Left/Right or mirror flips never invert sign.
+    u_ulnar = _radial_to_ulnar_axis(pts, frame.y_axis)
+    if u_ulnar is None:
+        return 0.0
+    ulnar_span = max(float(np.linalg.norm(pts[17] - pts[5])), 1e-6)
+
     rel_5_4 = pts[4] - pts[5]
-    x_proj = float(np.dot(rel_5_4, frame.x_axis))
+    x_proj = float(np.dot(rel_5_4, u_ulnar))
     y_proj = float(np.dot(rel_5_4, frame.y_axis))
 
-    # Lateral traversal from outside index MCP (-0.35 * span) across toward pinky (+0.65 * span).
-    lat_norm = x_proj / frame.knuckle_span
-    lat_opp = float(np.clip((lat_norm + 0.35) / 1.00, 0.0, 1.0))
+    # Lateral traversal from open thumb outside Index (-0.75 * span) across toward Pinky (+0.60 * span).
+    lat_norm = x_proj / ulnar_span
+    lat_opp = float(np.clip((lat_norm + 0.75) / 1.35, 0.0, 1.0))
 
-    # Distance in the palm plane from thumb tip (4) to pinky MCP (17) normalized by knuckle span.
-    p4_plane = np.array([float(np.dot(pts[4] - frame.origin, frame.x_axis)),
+    # Palm-plane distance from thumb tip (4) to Pinky MCP (17), normalized by knuckle span.
+    p4_plane = np.array([float(np.dot(pts[4] - frame.origin, u_ulnar)),
                          float(np.dot(pts[4] - frame.origin, frame.y_axis))])
-    p17_plane = np.array([float(np.dot(pts[17] - frame.origin, frame.x_axis)),
+    p17_plane = np.array([float(np.dot(pts[17] - frame.origin, u_ulnar)),
                           float(np.dot(pts[17] - frame.origin, frame.y_axis))])
-    dist_to_17 = float(np.linalg.norm(p4_plane - p17_plane)) / frame.knuckle_span
-    prox_opp = float(np.clip((1.65 - dist_to_17) / 1.25, 0.0, 1.0))
+    dist_to_17 = float(np.linalg.norm(p4_plane - p17_plane)) / ulnar_span
+    prox_opp = float(np.clip((1.75 - dist_to_17) / 1.25, 0.0, 1.0))
 
-    # Slight penalty if thumb tip extends far above knuckles along +Y instead of across palm.
     palm_inward = float(np.clip(1.0 - max(0.0, y_proj / max(frame.palm_scale, 1e-6) - 0.15), 0.3, 1.0))
-    return float(np.clip((0.60 * lat_opp + 0.40 * prox_opp) * palm_inward, 0.0, 1.0))
+    return float(np.clip((0.58 * lat_opp + 0.42 * prox_opp) * palm_inward, 0.0, 1.0))
 
 
 def calculate_joint_angles(
@@ -324,23 +354,40 @@ def calculate_joint_angles(
     result: Dict[str, Dict[str, float]] = {}
     for finger in FINGER_NAMES:
         ref, j1, j2, j3, tip = _FINGER_CHAINS[finger]
-        base = joint_angle_deg(pts[ref], pts[j1], pts[j2])
         middle = joint_angle_deg(pts[j1], pts[j2], pts[j3])
         tip_angle = joint_angle_deg(pts[j2], pts[j3], pts[tip])
 
-        wb, wm, wt = _WEIGHTS[finger]
-        joint_bend = (
-            wb * (180.0 - base) / 180.0
-            + wm * (180.0 - middle) / 180.0
-            + wt * (180.0 - tip_angle) / 180.0
-        )
+        if finger != "thumb" and frame.valid:
+            # Project proximal phalanx onto the sagittal flexion plane (palm forward Y, palm normal Z)
+            # so finger spreading (abduction/splay) does not read as finger closing.
+            prox = pts[j2] - pts[j1]
+            p_len = float(np.linalg.norm(prox))
+            if p_len > 1e-6:
+                v_prox = prox / p_len
+                y_p = float(np.dot(v_prox, frame.y_axis))
+                z_p = abs(float(np.dot(v_prox, frame.z_axis)))
+                mcp_flex_deg = math.degrees(math.atan2(z_p, y_p)) if (y_p * y_p + z_p * z_p) > 1e-8 else 0.0
+                base = float(np.clip(180.0 - mcp_flex_deg, 0.0, 180.0))
+            else:
+                base = 180.0
+        else:
+            base = joint_angle_deg(pts[ref], pts[j1], pts[j2])
 
-        opposition = 0.0
-        flexion = joint_bend
-        if finger == "thumb" and frame.valid:
-            opposition = _thumb_opposition(pts, frame)
-            w_opp = float(np.clip(thumb_opposition_weight, 0.0, 0.7))
+        if finger == "thumb":
+            cmc_bend = float(np.clip((_THUMB_CMC_BASE_DEG - base) / _THUMB_CMC_SPAN_DEG, 0.0, 1.0))
+            mcp_bend = float(np.clip((_THUMB_MCP_BASE_DEG - middle) / _THUMB_MCP_SPAN_DEG, 0.0, 1.0))
+            ip_bend = float(np.clip((_THUMB_IP_BASE_DEG - tip_angle) / _THUMB_IP_SPAN_DEG, 0.0, 1.0))
+            joint_bend = 0.25 * cmc_bend + 0.35 * mcp_bend + 0.40 * ip_bend
+
+            opposition = _thumb_opposition(pts, frame) if frame.valid else 0.0
+            w_opp = float(np.clip(thumb_opposition_weight, 0.0, 0.85))
             flexion = (1.0 - w_opp) * joint_bend + w_opp * opposition
+        else:
+            mcp_bend = float(np.clip((180.0 - base) / _MCP_FLEX_SPAN_DEG, 0.0, 1.0))
+            pip_bend = float(np.clip((180.0 - middle) / _PIP_FLEX_SPAN_DEG, 0.0, 1.0))
+            dip_bend = float(np.clip((180.0 - tip_angle) / _DIP_FLEX_SPAN_DEG, 0.0, 1.0))
+            flexion = 0.30 * mcp_bend + 0.45 * pip_bend + 0.25 * dip_bend
+            opposition = 0.0
 
         entry: Dict[str, float] = {
             "base_deg": float(base),
@@ -424,31 +471,39 @@ def synthetic_hand_from_flexions(
     p = cmc.copy()
     for k in range(3):
         closed_d = thumb_bends[k] / np.linalg.norm(thumb_bends[k])
-        d = thumb_open_dir * (1.0 - t_amt) + closed_d * t_amt
+        dot_ab = max(-1.0, min(1.0, float(np.dot(thumb_open_dir, closed_d))))
+        omega = math.acos(dot_ab)
+        if omega > 1e-4:
+            sin_o = math.sin(omega)
+            d = (math.sin((1.0 - t_amt) * omega) / sin_o) * thumb_open_dir + (math.sin(t_amt * omega) / sin_o) * closed_d
+        else:
+            d = thumb_open_dir
         d /= max(float(np.linalg.norm(d)), 1e-9)
         p = p + d * thumb_lengths[k]
         world[2 + k] = p
 
-    # Four fingers: MCP(5,9,13,17) -> PIP -> DIP -> TIP.
+    # Four fingers: MCP(5,9,13,17) -> PIP -> DIP -> TIP using exact angular articulation.
     finger_specs = [
         (np.array([-0.026, -0.085, 0.000]), -0.10, (0.036, 0.026, 0.020)),  # index
         (np.array([-0.004, -0.090, 0.002]),  0.00, (0.040, 0.029, 0.022)),  # middle
         (np.array([ 0.018, -0.086, 0.001]),  0.08, (0.036, 0.026, 0.020)),  # ring
         (np.array([ 0.038, -0.078, -0.001]), 0.16, (0.028, 0.021, 0.017)),  # little
     ]
-    curl_angles_rad = np.radians([85.0, 175.0, 260.0])
+    segment_bends_deg = (90.0, 95.0, 80.0)
     for idx, (mcp, spread, lengths) in enumerate(finger_specs):
         f_amt = f_vals[1 + idx]
         start = 5 + idx * 4
         world[start] = mcp
         p = mcp.copy()
-        open_d = np.array([spread, -1.0, 0.0])
-        open_d /= np.linalg.norm(open_d)
+        splay = spread * (1.0 - 0.7 * f_amt)
+        pitch_cum = 0.0
         for k in range(3):
-            theta = float(curl_angles_rad[k]) * f_amt
-            closed_d = np.array([spread * (1.0 - f_amt) * 0.3, -math.cos(theta), -math.sin(theta)])
-            closed_d /= np.linalg.norm(closed_d)
-            d = open_d * (1.0 - f_amt) + closed_d * f_amt
+            pitch_cum += math.radians(segment_bends_deg[k]) * f_amt
+            d = np.array([
+                splay * max(0.0, math.cos(pitch_cum)),
+                -math.cos(pitch_cum),
+                -math.sin(pitch_cum),
+            ], dtype=float)
             d /= max(float(np.linalg.norm(d)), 1e-9)
             p = p + d * lengths[k]
             world[start + 1 + k] = p

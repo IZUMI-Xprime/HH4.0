@@ -44,6 +44,14 @@ const char* toString(GripProfile g) {
     return "unknown";
 }
 
+const char* toString(FingerSelectMode m) {
+    switch (m) {
+        case FingerSelectMode::AUTO: return "auto";
+        case FingerSelectMode::MANUAL: return "manual";
+    }
+    return "unknown";
+}
+
 const char* toString(ResultCode c) {
     switch (c) {
         case ResultCode::OK: return "OK";
@@ -113,5 +121,11 @@ bool parseGripProfile(const char* text, GripProfile& out) {
     if (equalsIgnoreCase(text, "gentle")) { out = GripProfile::GENTLE; return true; }
     if (equalsIgnoreCase(text, "normal")) { out = GripProfile::NORMAL; return true; }
     if (equalsIgnoreCase(text, "firm")) { out = GripProfile::FIRM; return true; }
+    return false;
+}
+
+bool parseFingerSelectMode(const char* text, FingerSelectMode& out) {
+    if (equalsIgnoreCase(text, "auto")) { out = FingerSelectMode::AUTO; return true; }
+    if (equalsIgnoreCase(text, "manual")) { out = FingerSelectMode::MANUAL; return true; }
     return false;
 }

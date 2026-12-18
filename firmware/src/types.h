@@ -35,6 +35,11 @@ enum class GripProfile : uint8_t {
     FIRM = 2,
 };
 
+enum class FingerSelectMode : uint8_t {
+    AUTO = 0,
+    MANUAL = 1,
+};
+
 enum class ResultCode : uint8_t {
     OK = 0,
     INVALID_ARGUMENT,
@@ -65,9 +70,11 @@ const char* toString(MotionProfile p);
 const char* toString(OperatingMode m);
 const char* toString(CommandSource s);
 const char* toString(GripProfile g);
+const char* toString(FingerSelectMode m);
 const char* toString(ResultCode c);
 
 bool parseMotionProfile(const char* text, MotionProfile& out);
 bool parseOperatingMode(const char* text, OperatingMode& out);
 bool parseCommandSource(const char* text, CommandSource& out);
 bool parseGripProfile(const char* text, GripProfile& out);
+bool parseFingerSelectMode(const char* text, FingerSelectMode& out);

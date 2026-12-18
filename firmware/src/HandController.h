@@ -24,6 +24,9 @@ enum class HandEventType : uint8_t {
     MODE_CHANGE,
     GESTURE_STARTED,
     GESTURE_FINISHED,
+    LIMIT_TRIGGERED,
+    LIMIT_CLEARED,
+    FINGER_PRESENCE,
 };
 
 struct HandEvent {
@@ -103,13 +106,25 @@ class HandController {
 
     // --- Queries -----------------------------------------------------------
     bool fingerAvailable(uint8_t index) const { return index < kCount && available_[index]; }
+    bool fingerConfigured(uint8_t index) const { return index < kCount && configured_[index]; }
+    bool autoAttached(uint8_t index) const { return index < kCount && auto_attached_[index]; }
+    bool manualSelected(uint8_t index) const { return index < kCount && manual_selected_[index]; }
     uint8_t availableCount() const;
+    uint8_t configuredCount() const;
+    FingerSelectMode fingerSelectMode() const { return finger_select_mode_; }
     const FingerController& finger(uint8_t index) const { return fingers_[index]; }
     const FingerConfig* config(uint8_t index) const { return &configs_[index]; }
     uint32_t lastMotionMs(CommandSource source) const;
 
+    OpResult setFingerSelectMode(FingerSelectMode mode, CommandSource source, uint32_t now_ms);
+    OpResult setFingerSelection(const bool selected[kCount], CommandSource source, uint32_t now_ms);
+    OpResult rescanFingers(CommandSource source, uint32_t now_ms);
+
     void setAuxInput(uint8_t index, bool high);
+    void setAuxInput(uint8_t index, bool high, uint32_t now_ms);
     bool auxInput(uint8_t index) const { return index < kCount ? aux_inputs_[index] : false; }
+    bool limitTriggered(uint8_t index) const { return index < kCount && limit_triggered_[index]; }
+    int8_t limitHitDirection(uint8_t index) const { return index < kCount ? limit_hit_dir_[index] : 0; }
 
     // Fixed-size event queue. Returns false when empty.
     bool popEvent(HandEvent& out);
@@ -130,6 +145,16 @@ class HandController {
 
     bool camera_link_lost_;
     bool aux_inputs_[kCount];
+    bool configured_[kCount]{};
+    bool auto_attached_[kCount]{};
+    bool manual_selected_[kCount]{};
+    FingerSelectMode finger_select_mode_ = FingerSelectMode::MANUAL;
+    bool left_home_switch_[kCount]{};
+    bool limit_triggered_[kCount]{};
+    int8_t limit_hit_dir_[kCount]{};
+    int8_t last_motion_dir_[kCount]{};
+    float prev_position_[kCount]{};
+    uint32_t last_now_ms_ = 0;
     bool prev_contact_[kCount];
     bool prev_warning_[kCount];
     bool prev_fault_[kCount];
@@ -151,6 +176,9 @@ class HandController {
     void noteAcceptedCameraCommand(uint32_t now_ms);
     void handleCameraWatchdog(uint32_t now_ms);
     void handleGesturePlayback(uint32_t now_ms);
+    void recomputeAvailability(uint32_t now_ms, bool emit_events);
+    bool limitBlocksMove(uint8_t index, float target_deg) const;
+    int8_t inferLimitDirection(uint8_t index) const;
     void pushEvent(HandEventType type, uint8_t finger, uint32_t now_ms, const char* message);
     void resetEvents();
 };

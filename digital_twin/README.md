@@ -53,23 +53,20 @@ Multiple mapping entries can share one `finger_id`. If the real URDF has three
 coupled joints per finger, add three entries with the same `finger_id` and
 different `joint_name` / `direction` / offsets. No firmware change is needed.
 
-## Replacing the placeholder with the real URDF
+## Importing a real URDF (Browser + ROS 2)
 
-1. Put the real URDF at `robot_description/urdf/modular_hand.urdf` (or keep
-   any path and pass `urdf_file:=...` to the launch file). Put meshes in
-   `robot_description/meshes/`.
-2. Update `joint_mapping.yaml`:
-   - `robot_description`, `base_frame`, `angles` in radians;
-   - one entry per URDF joint, with real `joint_name`, `finger_id`;
-   - real `direction`, `zero_offset_deg`, `offset_rad`, `lower_rad`,
-     `upper_rad`;
-   - `clamp_to_limits: true` is recommended for visualization.
-3. Remove or set `placeholder: false`.
-4. Run `ros2 launch modular_hand_bridge twin.launch.py ...`.
-5. The dashboard, firmware, vision app and `/ws/twin` feed do not change.
+You can import any exported `.urdf` (plus optional `.stl` / `.obj` / `.dae` meshes) in two ways without touching firmware or protocol code:
 
-Browser viewer note: it draws the placeholder hand only and uses the first
-mapping entry per finger. Use RViz2 for the actual URDF.
+1. **Directly in the browser (`/twin/`):** open `http://127.0.0.1:8000/twin/`, pick your `.urdf` + mesh files under **Import URDF Model**, and click **Import & Render**. The backend stores the bundle in `robot_description/imported/`, auto-generates `imported_joint_mapping.yaml`, validates it with `JointMapper`, and updates Three.js live. Use **Reset** to restore the placeholder.
+2. **From CLI:**
+   ```bash
+   python digital_twin/urdf_importer.py path/to/hand.urdf --meshes path/to/meshes
+   # Reset back to placeholder:
+   python digital_twin/urdf_importer.py --reset
+   ```
+   (If your CAD export uses `.xacro`, expand it first: `xacro hand.xacro > hand.urdf`.)
+
+> Note: The browser viewer renders primitives (`box`, `cylinder`, `sphere`) plus Binary/ASCII `.stl` and `.obj` meshes directly. Use ROS 2 RViz2 if your URDF relies on `.dae` (Collada) meshes.
 
 ## ROS 2 bridge
 

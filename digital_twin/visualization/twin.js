@@ -1,17 +1,16 @@
-/* Browser-based placeholder digital twin viewer.
+/* Browser-based URDF digital twin viewer.
  *
- * Connects to the backend's read-only /ws/twin telemetry feed, maps servo
- * angles with digital_twin/joint_mapping.yaml (served by /api/twin/mapping),
- * and animates a primitive five-finger placeholder hand.
- *
- * This viewer is NOT a URDF renderer. The placeholder URDF is rendered by the
- * ROS 2 bridge + robot_state_publisher + RViz2. This page visualizes the same
- * commanded joint state in a browser using arbitrary placeholder geometry.
+ * Connects to the backend's read-only /ws/twin telemetry feed, loads either
+ * the built-in placeholder URDF or any user-imported URDF + STL/OBJ meshes
+ * via /api/twin/urdf and /api/twin/mapping, and animates arbitrary URDF
+ * kinematic joint trees directly in Three.js.
  */
 (() => {
   "use strict";
 
   const DEG_TO_RAD = Math.PI / 180;
+  const FINGER_COLORS = [0x0e7490, 0x15803d, 0xb45309, 0x6d28d9, 0x1d4ed8];
+  const FINGER_CSS = ["#0e7490", "#15803d", "#b45309", "#6d28d9", "#1d4ed8"];
   const FALLBACK_MAPPING = {
     state_source_field: "commanded_position",
     base_frame: "hand_base",
@@ -26,60 +25,13 @@
     ],
   };
 
-  // Placeholder geometry matching the primitive boxes in modular_hand.urdf.
-  // Coordinates here are URDF-like: x forward, y_left, z_up (converted below).
-  const PLACEHOLDER_FINGERS = [
-    {
-      id: 1, name: "thumb", color: "#0e7490", hex: 0x0e7490,
-      origin: [0.016, 0.050, 0.003],
-      segments: [
-        { center: [0.020, 0, 0], size: [0.038, 0.016, 0.014] },
-        { center: [0.053, 0, 0], size: [0.030, 0.014, 0.012] },
-        { center: [0.080, 0, 0], size: [0.024, 0.012, 0.010] },
-      ],
-    },
-    {
-      id: 2, name: "index", color: "#15803d", hex: 0x15803d,
-      origin: [0.038, 0.024, 0.003],
-      segments: [
-        { center: [0.025, 0, 0], size: [0.046, 0.018, 0.016] },
-        { center: [0.066, 0, 0], size: [0.032, 0.016, 0.014] },
-        { center: [0.098, 0, 0], size: [0.026, 0.014, 0.012] },
-      ],
-    },
-    {
-      id: 3, name: "middle", color: "#b45309", hex: 0xb45309,
-      origin: [0.042, 0.0, 0.003],
-      segments: [
-        { center: [0.027, 0, 0], size: [0.050, 0.018, 0.016] },
-        { center: [0.070, 0, 0], size: [0.034, 0.016, 0.014] },
-        { center: [0.104, 0, 0], size: [0.028, 0.014, 0.012] },
-      ],
-    },
-    {
-      id: 4, name: "ring", color: "#6d28d9", hex: 0x6d28d9,
-      origin: [0.038, -0.024, 0.003],
-      segments: [
-        { center: [0.024, 0, 0], size: [0.044, 0.017, 0.015] },
-        { center: [0.063, 0, 0], size: [0.030, 0.015, 0.013] },
-        { center: [0.093, 0, 0], size: [0.024, 0.013, 0.011] },
-      ],
-    },
-    {
-      id: 5, name: "little", color: "#1d4ed8", hex: 0x1d4ed8,
-      origin: [0.030, -0.046, 0.003],
-      segments: [
-        { center: [0.019, 0, 0], size: [0.034, 0.015, 0.013] },
-        { center: [0.050, 0, 0], size: [0.026, 0.013, 0.011] },
-        { center: [0.074, 0, 0], size: [0.020, 0.011, 0.010] },
-      ],
-    },
-  ];
-
   const state = {
     mapping: FALLBACK_MAPPING,
     mappingSource: "embedded fallback",
     urdfSource: "robot_description/urdf/modular_hand.urdf",
+    urdfXml: null,
+    summary: null,
+    imported: false,
     telemetry: null,
     telemetryAt: 0,
     simulated: null,
@@ -87,20 +39,26 @@
     ws: null,
     wsStatus: "connecting",
     reconnectTimer: null,
-    fingers: new Map(),
-    targetRot: new Map(),
+    urdfGroup: null,
+    gridHelper: null,
+    joints: new Map(), // joint_name -> { group, baseQuat, axis, currentAngle, targetAngle, materials, fingerId }
     lastFrame: 0,
     orbit: { target: [0.035, 0.0, 0.0], azimuth: 0.82, elevation: 0.38, distance: 0.40 },
+    defaultOrbit: { target: [0.035, 0.0, 0.0], azimuth: 0.82, elevation: 0.38, distance: 0.40 },
     pointers: new Map(),
     drag: null,
+    selectedUrdfFile: null,
+    selectedMeshFiles: [],
   };
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-  function toThree(v) {
-    // URDF (x forward, y left, z up) -> Three.js (x, y up, z = -y_left)
-    return [v[0], v[2], -v[1]];
+  function parseVec(text, fallback) {
+    if (!text) return fallback.slice();
+    const parts = String(text).trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length !== fallback.length || parts.some((n) => !Number.isFinite(n))) return fallback.slice();
+    return parts;
   }
 
   function capitalize(s) {
@@ -126,9 +84,104 @@
     return value;
   }
 
-  function findMappingForFinger(fingerId) {
-    const joints = Array.isArray(state.mapping.joints) ? state.mapping.joints : [];
-    return joints.find((j) => Number(j.finger_id) === Number(fingerId)) || null;
+  // ------------------------------------------------------- STL / OBJ Loaders -
+  function parseStlGeometry(buffer) {
+    if (!buffer || buffer.byteLength < 15) return null;
+    const view = new DataView(buffer);
+    let isBinary = false;
+    if (buffer.byteLength >= 84) {
+      const triCount = view.getUint32(80, true);
+      if (84 + triCount * 50 === buffer.byteLength) isBinary = true;
+    }
+    const positions = [];
+    const normals = [];
+    if (isBinary) {
+      const triCount = view.getUint32(80, true);
+      let off = 84;
+      for (let i = 0; i < triCount; i++) {
+        const nx = view.getFloat32(off, true);
+        const ny = view.getFloat32(off + 4, true);
+        const nz = view.getFloat32(off + 8, true);
+        for (let v = 0; v < 3; v++) {
+          const vo = off + 12 + v * 12;
+          positions.push(view.getFloat32(vo, true), view.getFloat32(vo + 4, true), view.getFloat32(vo + 8, true));
+          normals.push(nx, ny, nz);
+        }
+        off += 50;
+      }
+    } else {
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
+      const regex = /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
+      let match;
+      while ((match = regex.exec(text)) !== null) {
+        positions.push(Number(match[1]), Number(match[2]), Number(match[3]));
+      }
+    }
+    if (positions.length < 9) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    if (normals.length === positions.length) {
+      geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+    } else {
+      geo.computeVertexNormals();
+    }
+    return geo;
+  }
+
+  function parseObjGeometry(text) {
+    const verts = [];
+    const positions = [];
+    const lines = String(text || "").split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(/\s+/);
+      if (parts[0] === "v" && parts.length >= 4) {
+        verts.push([Number(parts[1]), Number(parts[2]), Number(parts[3])]);
+      } else if (parts[0] === "f" && parts.length >= 4) {
+        const idxs = [];
+        for (let i = 1; i < parts.length; i++) {
+          const rawIdx = parseInt(parts[i].split("/")[0], 10);
+          if (!Number.isFinite(rawIdx)) continue;
+          const idx = rawIdx < 0 ? verts.length + rawIdx : rawIdx - 1;
+          if (idx >= 0 && idx < verts.length) idxs.push(idx);
+        }
+        for (let i = 1; i + 1 < idxs.length; i++) {
+          for (const k of [idxs[0], idxs[i], idxs[i + 1]]) {
+            const p = verts[k];
+            positions.push(p[0], p[1], p[2]);
+          }
+        }
+      }
+    }
+    if (positions.length < 9) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  function resolveMeshUrl(rawFilename) {
+    const clean = String(rawFilename || "").trim().replace(/\\/g, "/");
+    if (!clean) return null;
+    const base = clean.split("/").pop();
+    if (state.summary && Array.isArray(state.summary.meshes)) {
+      const entry = state.summary.meshes.find((m) => m.filename && m.filename.toLowerCase() === base.toLowerCase());
+      if (entry && entry.url) return entry.url;
+    }
+    return state.imported ? `/twin/description/imported/meshes/${encodeURIComponent(base)}` : `/twin/description/meshes/${encodeURIComponent(base)}`;
+  }
+
+  async function loadMeshGeometry(url, ext) {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (ext === ".obj") {
+      return parseObjGeometry(await res.text());
+    }
+    if (ext === ".stl") {
+      return parseStlGeometry(await res.arrayBuffer());
+    }
+    return null;
   }
 
   // ------------------------------------------------------------------ UI ----
@@ -161,8 +214,35 @@
     const banner = $("estop-banner");
     banner.classList.toggle("hidden", !estop);
     if (estop) {
-      const reason = t.estop_reason ? "(" + t.estop_reason + ")" : "";
-      $("estop-reason").textContent = reason;
+      $("estop-reason").textContent = t.estop_reason ? "(" + t.estop_reason + ")" : "";
+    }
+  }
+
+  function updateModelInfoPanel() {
+    const s = state.summary;
+    const isImported = Boolean(state.imported);
+    const card = $("placeholder-card");
+    const badgeTitle = $("model-badge-title");
+    const badgeDesc = $("model-badge-desc");
+    const brandSub = $("brand-sub");
+    if (card) card.classList.toggle("is-imported", isImported);
+    if (badgeTitle) badgeTitle.textContent = isImported ? "Imported URDF model" : "Placeholder model";
+    if (badgeDesc) {
+      badgeDesc.innerHTML = isImported
+        ? `Rendering imported URDF <code>${s ? s.robot_name : "robot"}</code> from <code>active.urdf</code>. Joint targets follow open-loop controller telemetry.`
+        : `This view draws the built-in placeholder URDF (<code>modular_hand.urdf</code>). Import your real CAD <code>.urdf</code> and <code>.stl/.obj</code> meshes below to render it directly.`;
+    }
+    if (brandSub) brandSub.textContent = isImported ? "Read-only imported URDF" : "Read-only placeholder URDF";
+    if ($("mapping-source")) $("mapping-source").textContent = state.mappingSource;
+    if ($("urdf-source")) $("urdf-source").textContent = state.urdfSource;
+    if (s) {
+      if ($("urdf-robot")) $("urdf-robot").textContent = s.robot_name || "robot";
+      if ($("urdf-counts")) $("urdf-counts").textContent = `${s.link_count}L / ${s.movable_joint_count}M (${s.fixed_joint_count}F)`;
+      if ($("urdf-meshes")) {
+        if (!s.uses_meshes) $("urdf-meshes").textContent = `${s.primitive_visual_count} primitives`;
+        else if (s.missing_meshes && s.missing_meshes.length) $("urdf-meshes").textContent = `${s.resolved_meshes.length}/${s.meshes.length} (${s.missing_meshes.length} missing)`;
+        else $("urdf-meshes").textContent = `${s.resolved_meshes.length} loaded`;
+      }
     }
   }
 
@@ -175,8 +255,8 @@
     $("joint-count").textContent = joints.length + " joints";
 
     for (const entry of joints) {
-      const fingerMeta = PLACEHOLDER_FINGERS.find((f) => f.id === Number(entry.finger_id));
-      const color = fingerMeta ? fingerMeta.color : "#0b5cab";
+      const fIdx = Math.max(0, Math.min(4, Number(entry.finger_id) - 1));
+      const color = FINGER_CSS[fIdx] || "#0b5cab";
       const row = document.createElement("div");
       row.className = "joint-row";
       row.style.setProperty("--finger-color", color);
@@ -185,8 +265,8 @@
       top.className = "joint-top";
       const name = document.createElement("span");
       name.className = "joint-name";
-      name.textContent = capitalize(entry.finger_name || entry.joint_name);
-      name.title = entry.joint_name;
+      name.textContent = joints.length > 5 ? entry.joint_name : capitalize(entry.finger_name || entry.joint_name);
+      name.title = `${entry.joint_name} (finger ${entry.finger_id})`;
       const status = document.createElement("span");
       status.className = "joint-status";
       status.textContent = "WAITING";
@@ -232,11 +312,10 @@
   function applyTelemetryToHud() {
     const t = state.telemetry;
     const fingersById = new Map();
-    let estop = false;
     if (t && Array.isArray(t.fingers)) {
       for (const f of t.fingers) fingersById.set(Number(f.finger_id ?? f.id), f);
     }
-    estop = Boolean(t && t.estop);
+    const estop = Boolean(t && t.estop);
     const sourceField = state.mapping.state_source_field || "commanded_position";
 
     for (const r of state.rows.values()) {
@@ -262,7 +341,7 @@
       r.row.classList.toggle("is-fault", fault);
 
       if (fault) r.status.textContent = "FAULT";
-      else if (!available) r.status.textContent = "UNAVAILABLE";
+      else if (!available) r.status.textContent = "DETACHED";
       else if (finger.enabled === false) r.status.textContent = "DISABLED";
       else if (contact) r.status.textContent = "CONTACT";
       else if (estop) r.status.textContent = "E-STOP";
@@ -288,36 +367,37 @@
       for (const f of t.fingers) fingersById.set(Number(f.finger_id ?? f.id), f);
     }
     const sourceField = state.mapping.state_source_field || "commanded_position";
-    for (const meta of PLACEHOLDER_FINGERS) {
-      const model = state.fingers.get(meta.id);
+    const jointsList = Array.isArray(state.mapping.joints) ? state.mapping.joints : [];
+
+    for (const entry of jointsList) {
+      const model = state.joints.get(entry.joint_name);
       if (!model) continue;
-      const finger = fingersById.get(meta.id);
-      const entry = findMappingForFinger(meta.id);
-      if (finger && entry) {
+      const finger = fingersById.get(Number(entry.finger_id));
+      if (finger) {
         const servoRaw = finger[sourceField] ?? finger.estimated_position ?? finger.commanded_position;
         const servoAngle = Number(servoRaw);
         if (Number.isFinite(servoAngle)) {
-          const jointAngle = mapJoint(entry, servoAngle);
-          // URDF +y maps to Three -z, so rotation about Three +z is -jointAngle.
-          state.targetRot.set(meta.id, -jointAngle);
+          model.targetAngle = mapJoint(entry, servoAngle);
         }
       }
       const fault = Boolean(finger && finger.fault);
       const contact = Boolean(finger && finger.contact_detected && !fault);
       const unavailable = !finger || finger.available === false;
-      const mat = model.material;
-      if (fault) {
-        mat.emissive.setHex(0xb42318);
-        mat.emissiveIntensity = 0.85;
-      } else if (contact) {
-        mat.emissive.setHex(0xb45309);
-        mat.emissiveIntensity = 0.7;
-      } else if (unavailable) {
-        mat.emissive.setHex(0x9aa4ae);
-        mat.emissiveIntensity = 0.05;
-      } else {
-        mat.emissive.setHex(meta.hex);
-        mat.emissiveIntensity = 0.12;
+      for (const mInfo of model.materials) {
+        const mat = mInfo.material;
+        if (fault) {
+          mat.emissive.setHex(0xb42318);
+          mat.emissiveIntensity = 0.85;
+        } else if (contact) {
+          mat.emissive.setHex(0xb45309);
+          mat.emissiveIntensity = 0.70;
+        } else if (unavailable) {
+          mat.emissive.setHex(0x9aa4ae);
+          mat.emissiveIntensity = 0.04;
+        } else {
+          mat.emissive.setHex(mInfo.baseHex);
+          mat.emissiveIntensity = 0.10;
+        }
       }
     }
   }
@@ -327,9 +407,7 @@
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "hello" && msg.data) {
       const dev = msg.data.device;
-      if (dev && typeof dev.simulated === "boolean") {
-        state.simulated = dev.simulated;
-      }
+      if (dev && typeof dev.simulated === "boolean") state.simulated = dev.simulated;
       updateTopChips();
       return;
     }
@@ -358,32 +436,23 @@
     let ws;
     try {
       ws = new WebSocket(url);
-    } catch (err) {
+    } catch (_err) {
       setConnection("closed", "WS ERROR");
       scheduleReconnect();
       return;
     }
     state.ws = ws;
-    ws.onopen = () => {
-      if (state.ws !== ws) return;
-      setConnection("open", "CONNECTED");
-    };
+    ws.onopen = () => { if (state.ws === ws) setConnection("open", "CONNECTED"); };
     ws.onmessage = (ev) => {
       if (state.ws !== ws) return;
-      try {
-        handleMessage(JSON.parse(ev.data));
-      } catch (err) {
-        // Ignore malformed frames; never crash the viewer.
-      }
+      try { handleMessage(JSON.parse(ev.data)); } catch (_err) { /* ignore */ }
     };
     ws.onclose = () => {
       if (state.ws !== ws) return;
       setConnection("reconnecting", "RECONNECTING");
       scheduleReconnect();
     };
-    ws.onerror = () => {
-      try { ws.close(); } catch (err) { /* ignore */ }
-    };
+    ws.onerror = () => { try { ws.close(); } catch (_err) { /* ignore */ } };
   }
 
   function scheduleReconnect() {
@@ -399,10 +468,233 @@
   let camera;
   let renderer;
 
+  function clearUrdfScene() {
+    state.joints.clear();
+    if (state.urdfGroup && scene) {
+      scene.remove(state.urdfGroup);
+      state.urdfGroup = null;
+    }
+  }
+
+  function frameModelBounds(rootGroup) {
+    if (!rootGroup) return;
+    rootGroup.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(rootGroup);
+    if (box.isEmpty()) return;
+    const center = new THREE.Vector3();
+    const size = new THREE.Vector3();
+    box.getCenter(center);
+    box.getSize(size);
+    const maxDim = Math.max(size.x, size.y, size.z, 0.08);
+    const dist = clamp(maxDim * 2.1, 0.16, 2.5);
+    state.defaultOrbit = {
+      target: [center.x, center.y, center.z],
+      azimuth: 0.82,
+      elevation: 0.38,
+      distance: dist,
+    };
+    state.orbit = { ...state.defaultOrbit, target: [...state.defaultOrbit.target] };
+    if (state.gridHelper) {
+      state.gridHelper.position.set(center.x, box.min.y - 0.01, center.z);
+    }
+    updateCamera();
+  }
+
+  async function buildUrdfFromXml(xmlText) {
+    if (!scene || !xmlText) return;
+    clearUrdfScene();
+
+    const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+    const robot = doc.querySelector("robot");
+    if (!robot) return;
+
+    // Top-level URDF material table.
+    const matDefs = new Map();
+    for (const matEl of robot.querySelectorAll(":scope > material")) {
+      const mname = matEl.getAttribute("name");
+      const colEl = matEl.querySelector("color");
+      if (mname && colEl) {
+        const rgba = parseVec(colEl.getAttribute("rgba"), [0.55, 0.62, 0.70, 1.0]);
+        matDefs.set(mname, rgba);
+      }
+    }
+
+    const urdfRoot = new THREE.Group();
+    // Convert URDF (x forward, y left, z up) to Three.js (x, y up, z=-y) cleanly.
+    urdfRoot.rotation.x = -Math.PI / 2;
+    scene.add(urdfRoot);
+    state.urdfGroup = urdfRoot;
+
+    const mapByJoint = new Map();
+    for (const j of state.mapping.joints || []) mapByJoint.set(j.joint_name, j);
+
+    const linkGroups = new Map();
+    const linkDirectMats = new Map();
+    const meshPromises = [];
+
+    for (const linkEl of robot.querySelectorAll(":scope > link")) {
+      const lname = linkEl.getAttribute("name");
+      if (!lname) continue;
+      const lGroup = new THREE.Group();
+      lGroup.name = lname;
+      linkGroups.set(lname, lGroup);
+      const mats = [];
+      linkDirectMats.set(lname, mats);
+
+      for (const vis of linkEl.querySelectorAll(":scope > visual")) {
+        const geomEl = vis.querySelector(":scope > geometry");
+        if (!geomEl) continue;
+        const originEl = vis.querySelector(":scope > origin");
+        const xyz = parseVec(originEl ? originEl.getAttribute("xyz") : null, [0, 0, 0]);
+        const rpy = parseVec(originEl ? originEl.getAttribute("rpy") : null, [0, 0, 0]);
+
+        let rgba = [0.48, 0.55, 0.63, 1.0];
+        const visMatEl = vis.querySelector(":scope > material");
+        if (visMatEl) {
+          const inlineCol = visMatEl.querySelector("color");
+          const mref = visMatEl.getAttribute("name");
+          if (inlineCol) rgba = parseVec(inlineCol.getAttribute("rgba"), rgba);
+          else if (mref && matDefs.has(mref)) rgba = matDefs.get(mref);
+        }
+        const threeColor = new THREE.Color(rgba[0], rgba[1], rgba[2]);
+        const baseHex = threeColor.getHex();
+        const material = new THREE.MeshStandardMaterial({
+          color: threeColor,
+          metalness: 0.35,
+          roughness: 0.42,
+          emissive: baseHex,
+          emissiveIntensity: 0.08,
+          transparent: rgba[3] < 0.99,
+          opacity: rgba[3],
+        });
+        mats.push({ material, baseHex });
+
+        const visGroup = new THREE.Group();
+        visGroup.position.set(xyz[0], xyz[1], xyz[2]);
+        visGroup.setRotationFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], "ZYX"));
+
+        const boxEl = geomEl.querySelector("box");
+        const cylEl = geomEl.querySelector("cylinder");
+        const sphEl = geomEl.querySelector("sphere");
+        const meshEl = geomEl.querySelector("mesh");
+
+        if (boxEl) {
+          const sz = parseVec(boxEl.getAttribute("size"), [0.02, 0.02, 0.02]);
+          const mesh = new THREE.Mesh(new THREE.BoxGeometry(sz[0], sz[1], sz[2]), material);
+          visGroup.add(mesh);
+        } else if (cylEl) {
+          const r = Number(cylEl.getAttribute("radius") || 0.01);
+          const l = Number(cylEl.getAttribute("length") || 0.03);
+          const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, l, 24), material);
+          mesh.rotation.x = Math.PI / 2; // URDF cylinder aligns with Z; Three aligns with Y
+          visGroup.add(mesh);
+        } else if (sphEl) {
+          const r = Number(sphEl.getAttribute("radius") || 0.01);
+          const mesh = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 16), material);
+          visGroup.add(mesh);
+        } else if (meshEl) {
+          const rawFile = meshEl.getAttribute("filename") || "";
+          const scale = parseVec(meshEl.getAttribute("scale"), [1, 1, 1]);
+          visGroup.scale.set(scale[0], scale[1], scale[2]);
+          const ext = (rawFile.split(".").pop() ? "." + rawFile.split(".").pop().toLowerCase() : "");
+          const url = resolveMeshUrl(rawFile);
+          if (url && (ext === ".stl" || ext === ".obj")) {
+            meshPromises.push(
+              loadMeshGeometry(url, ext)
+                .then((geo) => {
+                  if (geo) visGroup.add(new THREE.Mesh(geo, material));
+                })
+                .catch(() => {
+                  const wire = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.018, 0.018, 0.018),
+                    new THREE.MeshBasicMaterial({ color: 0xb45309, wireframe: true })
+                  );
+                  visGroup.add(wire);
+                })
+            );
+          } else {
+            const wire = new THREE.Mesh(
+              new THREE.BoxGeometry(0.018, 0.018, 0.018),
+              new THREE.MeshBasicMaterial({ color: 0xb45309, wireframe: true })
+            );
+            visGroup.add(wire);
+          }
+        }
+        lGroup.add(visGroup);
+      }
+    }
+
+    const childNames = new Set();
+    const jointNodes = [];
+    for (const jEl of robot.querySelectorAll(":scope > joint")) {
+      const jname = jEl.getAttribute("name");
+      const jtype = (jEl.getAttribute("type") || "fixed").toLowerCase();
+      const parentEl = jEl.querySelector(":scope > parent");
+      const childEl = jEl.querySelector(":scope > child");
+      if (!jname || !parentEl || !childEl) continue;
+      const pname = parentEl.getAttribute("link");
+      const cname = childEl.getAttribute("link");
+      const pGroup = linkGroups.get(pname);
+      const cGroup = linkGroups.get(cname);
+      if (!pGroup || !cGroup) continue;
+
+      childNames.add(cname);
+      const originEl = jEl.querySelector(":scope > origin");
+      const xyz = parseVec(originEl ? originEl.getAttribute("xyz") : null, [0, 0, 0]);
+      const rpy = parseVec(originEl ? originEl.getAttribute("rpy") : null, [0, 0, 0]);
+      const axisEl = jEl.querySelector(":scope > axis");
+      const axisArr = parseVec(axisEl ? axisEl.getAttribute("xyz") : null, [1, 0, 0]);
+      const axisVec = new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]);
+      if (axisVec.lengthSq() < 1e-8) axisVec.set(0, 1, 0);
+      axisVec.normalize();
+
+      const jGroup = new THREE.Group();
+      jGroup.name = jname;
+      jGroup.position.set(xyz[0], xyz[1], xyz[2]);
+      const baseQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], "ZYX"));
+      jGroup.quaternion.copy(baseQuat);
+
+      if (jtype === "revolute" || jtype === "continuous") {
+        const hingeMat = new THREE.MeshStandardMaterial({ color: 0x4c5661, metalness: 0.45, roughness: 0.45 });
+        const hinge = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.016, 16), hingeMat);
+        hinge.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axisVec);
+        jGroup.add(hinge);
+      }
+
+      jGroup.add(cGroup);
+      pGroup.add(jGroup);
+      jointNodes.push({ jname, jtype, cname, jGroup, baseQuat, axisVec });
+    }
+
+    for (const [lname, lGroup] of linkGroups) {
+      if (!childNames.has(lname)) urdfRoot.add(lGroup);
+    }
+
+    // Collect materials downstream per mapped joint.
+    for (const jn of jointNodes) {
+      const mapping = mapByJoint.get(jn.jname);
+      if (!mapping) continue;
+      const mats = linkDirectMats.get(jn.cname) || [];
+      state.joints.set(jn.jname, {
+        group: jn.jGroup,
+        baseQuat: jn.baseQuat,
+        axis: jn.axisVec,
+        currentAngle: 0,
+        targetAngle: 0,
+        materials: mats,
+        fingerId: mapping.finger_id,
+      });
+    }
+
+    if (meshPromises.length) await Promise.all(meshPromises);
+    frameModelBounds(urdfRoot);
+    applyTelemetryToScene();
+  }
+
   function initScene() {
     if (!window.THREE) {
       const fatal = $("fatal");
-      fatal.textContent = "Three.js failed to load. Expected vendor file /twin/three.min.js. The browser twin is an optional viewer; the ROS 2 bridge and dashboard are unaffected.";
+      fatal.textContent = "Three.js failed to load. Expected vendor file /twin/three.min.js.";
       fatal.classList.remove("hidden");
       return false;
     }
@@ -413,7 +705,7 @@
     renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.005, 10);
+    camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.005, 15);
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0xd6dde4, 1.7);
     scene.add(hemi);
@@ -432,77 +724,17 @@
       grid.material.transparent = true;
       grid.material.opacity = 0.8;
     }
+    state.gridHelper = grid;
     scene.add(grid);
 
-    buildHandModel();
     bindPointerControls(canvas);
     window.addEventListener("resize", onResize);
     updateCamera();
     return true;
   }
 
-  function addBox(group, center, size, material) {
-    const geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
-    const mesh = new THREE.Mesh(geo, material);
-    mesh.position.set(center[0], center[1], center[2]);
-    group.add(mesh);
-    return mesh;
-  }
-
-  function buildHandModel() {
-    const palmMat = new THREE.MeshStandardMaterial({ color: 0x8d99a6, metalness: 0.35, roughness: 0.5 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x4c5661, metalness: 0.45, roughness: 0.45 });
-    const metalMat = new THREE.MeshStandardMaterial({ color: 0xc2c9d1, metalness: 0.7, roughness: 0.35 });
-
-    // Palm at URDF (-0.005, 0, 0), size 0.086 x 0.024 x 0.10 -> Three (x, y=up, z=-y_left)
-    const palm = addBox(scene, [-0.005, 0, 0], [0.086, 0.024, 0.10], palmMat);
-    palm.name = "placeholder_palm";
-    addBox(scene, [-0.064, 0, 0], [0.040, 0.030, 0.060], darkMat);
-
-    const plateGeo = new THREE.CylinderGeometry(0.052, 0.056, 0.004, 56);
-    const plateMat = new THREE.MeshStandardMaterial({ color: 0x5b6774, metalness: 0.5, roughness: 0.45 });
-    const plate = new THREE.Mesh(plateGeo, plateMat);
-    plate.position.set(-0.005, -0.020, 0);
-    scene.add(plate);
-
-    const ringGeo = new THREE.RingGeometry(0.057, 0.060, 64);
-    const ringMat = new THREE.MeshBasicMaterial({ color: 0x0b5cab, transparent: true, opacity: 0.45, side: THREE.DoubleSide });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(-0.005, -0.0178, 0);
-    scene.add(ring);
-
-    for (const meta of PLACEHOLDER_FINGERS) {
-      const origin = toThree(meta.origin);
-      const joint = new THREE.Group();
-      joint.position.set(origin[0], origin[1], origin[2]);
-      const material = new THREE.MeshStandardMaterial({
-        color: meta.hex,
-        metalness: 0.35,
-        roughness: 0.34,
-        emissive: meta.hex,
-        emissiveIntensity: 0.12,
-      });
-      for (const seg of meta.segments) {
-        const c = toThree(seg.center);
-        addBox(joint, c, [seg.size[0], seg.size[2], seg.size[1]], material);
-      }
-      const hingeGeo = new THREE.CylinderGeometry(0.0075, 0.0075, 0.021, 22);
-      const hinge = new THREE.Mesh(hingeGeo, darkMat);
-      hinge.rotation.x = Math.PI / 2;
-      joint.add(hinge);
-      const capGeo = new THREE.CylinderGeometry(0.0032, 0.0032, 0.026, 16);
-      const cap = new THREE.Mesh(capGeo, metalMat);
-      cap.rotation.x = Math.PI / 2;
-      joint.add(cap);
-
-      scene.add(joint);
-      state.fingers.set(meta.id, { group: joint, material, meta });
-      state.targetRot.set(meta.id, 0);
-    }
-  }
-
   function updateCamera() {
+    if (!camera) return;
     const o = state.orbit;
     const ce = Math.cos(o.elevation);
     camera.position.set(
@@ -524,9 +756,7 @@
   }
 
   function resetView() {
-    state.orbit.azimuth = 0.82;
-    state.orbit.elevation = 0.38;
-    state.orbit.distance = 0.40;
+    state.orbit = { ...state.defaultOrbit, target: [...state.defaultOrbit.target] };
     updateCamera();
   }
 
@@ -548,7 +778,7 @@
       if (state.pointers.size === 2 && state.pinch) {
         const pts = Array.from(state.pointers.values());
         const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        state.orbit.distance = clamp(state.orbit.distance * (state.pinch / Math.max(dist, 1)), 0.18, 0.9);
+        state.orbit.distance = clamp(state.orbit.distance * (state.pinch / Math.max(dist, 1)), 0.10, 2.8);
         state.pinch = dist;
         updateCamera();
         return;
@@ -558,7 +788,7 @@
       const dy = ev.clientY - state.drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) state.drag.moved = true;
       state.orbit.azimuth = state.drag.azimuth - dx * 0.006;
-      state.orbit.elevation = clamp(state.drag.elevation + dy * 0.005, 0.06, 1.32);
+      state.orbit.elevation = clamp(state.drag.elevation + dy * 0.005, -0.4, 1.45);
       updateCamera();
     });
     const release = (ev) => {
@@ -570,7 +800,7 @@
     canvas.addEventListener("pointercancel", release);
     canvas.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      state.orbit.distance = clamp(state.orbit.distance * (1 + Math.sign(ev.deltaY) * 0.08), 0.18, 0.9);
+      state.orbit.distance = clamp(state.orbit.distance * (1 + Math.sign(ev.deltaY) * 0.08), 0.10, 2.8);
       updateCamera();
     }, { passive: false });
     canvas.addEventListener("dblclick", resetView);
@@ -581,11 +811,116 @@
     const dt = Math.min(0.05, Math.max(0.001, (now - state.lastFrame) / 1000 || 0.016));
     state.lastFrame = now;
     const k = Math.min(1, dt * 14);
-    for (const [id, model] of state.fingers) {
-      const target = state.targetRot.get(id) ?? 0;
-      model.group.rotation.z += (target - model.group.rotation.z) * k;
+    const qDelta = new THREE.Quaternion();
+    for (const model of state.joints.values()) {
+      model.currentAngle += (model.targetAngle - model.currentAngle) * k;
+      qDelta.setFromAxisAngle(model.axis, model.currentAngle);
+      model.group.quaternion.copy(model.baseQuat).multiply(qDelta);
     }
     if (renderer && scene && camera) renderer.render(scene, camera);
+  }
+
+  // ----------------------------------------------------------- URDF Import ---
+  function bufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function bindImportControls() {
+    const urdfInput = $("urdf-file-input");
+    const meshInput = $("mesh-files-input");
+    const btnPickUrdf = $("btn-pick-urdf");
+    const btnPickMeshes = $("btn-pick-meshes");
+    const btnImport = $("btn-import-urdf");
+    const btnReset = $("btn-reset-urdf");
+    const note = $("import-files-note");
+    const status = $("import-status");
+
+    if (!urdfInput || !btnImport) return;
+    const refreshNote = () => {
+      const parts = [];
+      if (state.selectedUrdfFile) parts.push(state.selectedUrdfFile.name);
+      if (state.selectedMeshFiles.length) parts.push(`${state.selectedMeshFiles.length} mesh file(s)`);
+      note.textContent = parts.length ? parts.join(" + ") : "No files selected yet.";
+      btnImport.disabled = !state.selectedUrdfFile;
+    };
+
+    btnPickUrdf.addEventListener("click", () => urdfInput.click());
+    btnPickMeshes.addEventListener("click", () => meshInput.click());
+    urdfInput.addEventListener("change", () => {
+      state.selectedUrdfFile = urdfInput.files && urdfInput.files[0] ? urdfInput.files[0] : null;
+      status.textContent = "";
+      refreshNote();
+    });
+    meshInput.addEventListener("change", () => {
+      state.selectedMeshFiles = meshInput.files ? Array.from(meshInput.files) : [];
+      refreshNote();
+    });
+
+    btnImport.addEventListener("click", async () => {
+      if (!state.selectedUrdfFile) return;
+      btnImport.disabled = true;
+      status.className = "import-status";
+      status.textContent = "Uploading and parsing URDF...";
+      try {
+        const urdfXml = await state.selectedUrdfFile.text();
+        const meshes = [];
+        for (const f of state.selectedMeshFiles) {
+          meshes.push({ name: f.name, content_b64: bufferToBase64(await f.arrayBuffer()) });
+        }
+        const res = await fetch("/api/twin/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ urdf_xml: urdfXml, meshes }),
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || `HTTP ${res.status}`);
+        state.mapping = payload.mapping;
+        state.mappingSource = "imported_joint_mapping.yaml";
+        state.urdfSource = "imported/active.urdf";
+        state.summary = payload.summary || null;
+        state.imported = true;
+        state.urdfXml = urdfXml;
+        updateModelInfoPanel();
+        buildJointRows();
+        applyTelemetryToHud();
+        await buildUrdfFromXml(urdfXml);
+        const miss = state.summary && state.summary.missing_meshes && state.summary.missing_meshes.length
+          ? ` (missing meshes: ${state.summary.missing_meshes.join(", ")})` : "";
+        status.className = "import-status ok";
+        status.textContent = `Imported '${state.summary.robot_name}' (${state.summary.movable_joint_count} movable joints)${miss}`;
+      } catch (err) {
+        status.className = "import-status err";
+        status.textContent = String(err.message || err);
+      } finally {
+        btnImport.disabled = !state.selectedUrdfFile;
+      }
+    });
+
+    btnReset.addEventListener("click", async () => {
+      status.className = "import-status";
+      status.textContent = "Resetting to placeholder...";
+      try {
+        const res = await fetch("/api/twin/reset", { method: "POST" });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || `HTTP ${res.status}`);
+        await loadMapping();
+        updateModelInfoPanel();
+        buildJointRows();
+        applyTelemetryToHud();
+        if (state.urdfXml) await buildUrdfFromXml(state.urdfXml);
+        status.className = "import-status ok";
+        status.textContent = "Restored placeholder modular_hand.urdf.";
+      } catch (err) {
+        status.className = "import-status err";
+        status.textContent = String(err.message || err);
+      }
+    });
   }
 
   function watchdog() {
@@ -601,31 +936,49 @@
   // ------------------------------------------------------------------- Boot --
   async function loadMapping() {
     try {
+      const res = await fetch("/api/twin/urdf", { cache: "no-store" });
+      if (res.ok) {
+        const payload = await res.json();
+        if (payload && payload.mapping && Array.isArray(payload.mapping.joints)) {
+          state.mapping = payload.mapping;
+          state.imported = Boolean(payload.imported);
+          state.mappingSource = state.imported ? "imported_joint_mapping.yaml" : "joint_mapping.yaml";
+          state.urdfSource = String(payload.mapping.robot_description || state.urdfSource).split(/[\\/]/).slice(-1)[0];
+          state.summary = payload.summary || null;
+          state.urdfXml = payload.xml || null;
+        }
+      }
+    } catch (_err) {
+      // Fall through to /api/twin/mapping or static fallback.
+    }
+    try {
       const res = await fetch("/api/twin/mapping", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const payload = await res.json();
       if (payload && payload.mapping && Array.isArray(payload.mapping.joints)) {
         state.mapping = payload.mapping;
+        state.imported = Boolean(payload.imported);
         state.mappingSource = payload.source ? String(payload.source).split(/[\\/]/).slice(-1)[0] : "joint_mapping.yaml";
         state.urdfSource = String(payload.mapping.robot_description || state.urdfSource).split(/[\\/]/).slice(-1)[0];
+        if (payload.summary) state.summary = payload.summary;
         if (typeof payload.simulated === "boolean") state.simulated = payload.simulated;
         return;
       }
-    } catch (err) {
-      // Keep embedded fallback mapping when served as a plain static file.
+    } catch (_err) {
+      state.mappingSource = "embedded fallback (backend API unavailable)";
     }
-    state.mappingSource = "embedded fallback (backend API unavailable)";
   }
 
   async function boot() {
     await loadMapping();
     buildJointRows();
-    $("mapping-source").textContent = state.mappingSource;
-    $("urdf-source").textContent = state.urdfSource;
+    updateModelInfoPanel();
     updateTopChips();
     applyTelemetryToHud();
+    bindImportControls();
     const ok = initScene();
     if (ok) {
+      if (state.urdfXml) await buildUrdfFromXml(state.urdfXml);
       state.lastFrame = performance.now();
       window.requestAnimationFrame(animate);
     }

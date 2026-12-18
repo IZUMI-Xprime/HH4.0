@@ -968,6 +968,79 @@ void test_communication_protocol() {
     CHECK(tx.sent.empty());
 }
 
+void test_limit_switches_and_finger_selection() {
+    Rig rig;
+    CHECK(rig.begin_default());
+    MockTransport tx;
+    Communication comm(rig.hand, tx);
+    comm.begin(0);
+
+    // Simulate active-LOW switches attached only on I1 (index 0) and I3 (index 2).
+    rig.hand.setAuxInput(0, true, 0);
+    rig.hand.setAuxInput(2, true, 0);
+    CHECK(rig.hand.rescanFingers(CommandSource::SYSTEM, 0).ok());
+    CHECK(rig.hand.fingerSelectMode() == FingerSelectMode::AUTO);
+    CHECK(rig.hand.configuredCount() == 5);
+    CHECK(rig.hand.availableCount() == 2);
+    CHECK(rig.hand.fingerAvailable(0) && !rig.hand.fingerAvailable(1) && rig.hand.fingerAvailable(2));
+
+    // Detached finger 2 reports NOT_READY on control and non-fault "detached" in telemetry.
+    CHECK(rig.hand.enableFinger(2, CommandSource::MANUAL).code == ResultCode::NOT_READY);
+    comm.processLine("{\"id\":10,\"command\":\"GET_STATUS\"}", 10);
+    {
+        JsonDocument doc;
+        CHECK(parseLast(tx, doc));
+        CHECK(std::strcmp(doc["finger_select_mode"] | "", "auto") == 0);
+        CHECK(doc["attached_fingers"].as<int>() == 2);
+        CHECK(doc["configured_fingers"].as<int>() == 5);
+        JsonObjectConst f2 = doc["fingers"][1];
+        CHECK(f2["available"].as<bool>() == false);
+        CHECK(f2["configured"].as<bool>() == true);
+        CHECK(f2["fault"].as<bool>() == false);
+        CHECK(std::strcmp(f2["fault_code"] | "", "NONE") == 0);
+        CHECK(std::strcmp(f2["calibration_status"] | "", "detached") == 0);
+    }
+
+    // Finger 1 rests on its home switch (LOW) at scan time, so it can move off home without stalling.
+    CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 20).ok());
+    CHECK(rig.hand.enableFinger(1, CommandSource::MANUAL).ok());
+    CHECK(rig.hand.setPosition(1, 90.0f, CommandSource::MANUAL, 30).ok());
+    rig.update_n(15, kIdleRaw, 0.01f);
+    CHECK(rig.hand.finger(0).getPosition() > 1.0f);
+
+    // Clear home switch (HIGH), continue increasing toward 150, then trip active-LOW limit switch.
+    rig.hand.setAuxInput(0, false, 200);
+    CHECK(!rig.hand.limitTriggered(0));
+    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 210).ok());
+    rig.update_n(5, kIdleRaw, 0.01f);
+    rig.hand.setAuxInput(0, true, 260);
+    CHECK(rig.hand.limitTriggered(0));
+    CHECK(rig.hand.limitHitDirection(0) == 1);
+    CHECK(!rig.hand.finger(0).isMoving());
+    // Advancing further in +direction is blocked; reversing off switch is permitted.
+    CHECK(rig.hand.setPosition(1, 165.0f, CommandSource::MANUAL, 270).code == ResultCode::LIMIT_VIOLATION);
+    CHECK(rig.hand.setPosition(1, 10.0f, CommandSource::MANUAL, 275).ok());
+    rig.hand.setAuxInput(0, false, 300);
+    CHECK(!rig.hand.limitTriggered(0));
+
+    // Hot-plugging switch I2 (HIGH -> LOW) in AUTO mode attaches finger 2.
+    rig.hand.setAuxInput(1, true, 320);
+    CHECK(rig.hand.fingerAvailable(1));
+    CHECK(rig.hand.availableCount() == 3);
+
+    // Manual finger selection via protocol; camera source is rejected.
+    comm.processLine("{\"id\":11,\"command\":\"SET_FINGER_SELECTION\",\"fingers\":[false,true,false,false,true],\"source\":\"camera\"}", 330);
+    CHECK(std::strcmp(responseCode(tx), "SOURCE_NOT_ALLOWED") == 0);
+    comm.processLine("{\"id\":12,\"command\":\"SET_FINGER_SELECTION\",\"fingers\":[false,true,false,false,true]}", 340);
+    CHECK(rig.hand.fingerSelectMode() == FingerSelectMode::MANUAL);
+    CHECK(rig.hand.availableCount() == 2);
+    CHECK(!rig.hand.fingerAvailable(0) && rig.hand.fingerAvailable(1) && rig.hand.fingerAvailable(4));
+
+    comm.processLine("{\"id\":13,\"command\":\"SET_FINGER_MODE\",\"mode\":\"auto\"}", 350);
+    CHECK(rig.hand.fingerSelectMode() == FingerSelectMode::AUTO);
+    CHECK(rig.hand.availableCount() == 3);
+}
+
 }  // namespace
 
 int run_firmware_tests_impl() {
@@ -985,6 +1058,7 @@ int run_firmware_tests_impl() {
     test_gesture_recording_and_playback();
     test_modular_finger_removal();
     test_communication_protocol();
+    test_limit_switches_and_finger_selection();
 
     std::cout << "Firmware tests: " << (g_checks - g_failures) << "/" << g_checks << " checks passed" << std::endl;
     if (g_failures > 0) {

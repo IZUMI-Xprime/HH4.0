@@ -137,8 +137,13 @@ def compute_finger_health(telemetry: Optional[Dict[str, Any]]) -> Dict[str, Any]
         return {"fingers": [], "summary": "no telemetry"}
     out = []
     any_alert = False
+    attached_count = 0
     for f in telemetry["fingers"]:
         fid = f.get("id")
+        if not bool(f.get("available", True)):
+            out.append({"id": fid, "name": f.get("name"), "available": False, "flags": [], "ok": True})
+            continue
+        attached_count += 1
         current = float(f.get("current") or 0.0)
         baseline = float(f.get("baseline_current") or 0.0)
         max_current = float(f.get("max_current") or 0.0)
@@ -159,7 +164,7 @@ def compute_finger_health(telemetry: Optional[Dict[str, Any]]) -> Dict[str, Any]
             flags.append("possible_disconnected_actuator")
         if flags:
             any_alert = True
-        out.append({"id": fid, "name": f.get("name"), "flags": flags, "ok": not flags})
+        out.append({"id": fid, "name": f.get("name"), "available": True, "flags": flags, "ok": not flags})
     summary = "no telemetry"
     if out:
         if any(f["flags"] and any(flag in ("persistent_overload",) for flag in f["flags"]) for f in out):
@@ -168,6 +173,8 @@ def compute_finger_health(telemetry: Optional[Dict[str, Any]]) -> Dict[str, Any]
             summary = "advisory items"
         elif telemetry.get("estop"):
             summary = "emergency stop latched"
+        elif attached_count == 0:
+            summary = "no attached fingers"
         else:
             summary = "all monitored fingers nominal"
     return {"fingers": out, "summary": summary}

@@ -78,6 +78,15 @@ class SimFinger:
         self.overload_ms = 120.0
         self.grip_profile = "normal"
 
+        self.configured = True
+        self.auto_attached = True
+        self.manual_selected = True
+        self.available = True
+        self.left_home_switch = True
+        self.limit_triggered = False
+        self.limit_hit_dir = 0
+        self._last_motion_dir = 0
+
         self.position = self.open_angle
         self.target = self.open_angle
         self.velocity = 0.0
@@ -142,7 +151,7 @@ class SimFinger:
 
     @property
     def controllable(self) -> bool:
-        return self.enabled and not self.fault and not self.relaxed
+        return self.available and self.enabled and not self.fault and not self.relaxed
 
     def fraction(self, angle: float) -> float:
         span = self.closed_angle - self.open_angle
@@ -348,7 +357,93 @@ class SimulatedHand:
         self.custom_gestures: Dict[str, Dict[str, Any]] = {}
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
         self._inputs = [False] * 5
+        self.finger_select_mode = "manual"
         self._last_telemetry_ms = 0
+        self._last_now_ms = 0
+
+    def _available_count(self) -> int:
+        return sum(1 for f in self.fingers if f.available)
+
+    def _configured_count(self) -> int:
+        return sum(1 for f in self.fingers if f.configured)
+
+    def _limit_blocks_move(self, f: SimFinger, target_deg: float) -> bool:
+        if not f.limit_triggered:
+            return False
+        delta = float(target_deg) - f.position
+        if abs(delta) <= 1e-4:
+            return False
+        if f.limit_hit_dir == 0:
+            return True
+        return (f.limit_hit_dir > 0 and delta > 1e-4) or (f.limit_hit_dir < 0 and delta < -1e-4)
+
+    def _infer_limit_direction(self, f: SimFinger) -> int:
+        if f.moving:
+            delta = f.target - f.position
+            if delta > 1e-4:
+                return 1
+            if delta < -1e-4:
+                return -1
+        return f._last_motion_dir
+
+    def _recompute_availability(self, now_ms: int, emit_events: bool) -> None:
+        for i, f in enumerate(self.fingers):
+            prev = f.available
+            want = f.auto_attached if self.finger_select_mode == "auto" else f.manual_selected
+            nxt = f.configured and want
+            f.available = nxt
+            if prev and not nxt:
+                self._disable_finger(f, hold=False)
+                f.limit_triggered = False
+                f.limit_hit_dir = 0
+                if emit_events:
+                    self._event("finger_presence", f.id, now_ms, "finger detached")
+            elif not prev and nxt:
+                if not self._inputs[i]:
+                    f.left_home_switch = True
+                if emit_events:
+                    self._event("finger_presence", f.id, now_ms, "finger attached")
+        if self._gesture_playing and self._available_count() == 0:
+            self._gesture_playing = False
+            self._active_gesture = None
+
+    def set_aux_input(self, finger: int, high: bool, now_ms: Optional[int] = None) -> None:
+        if finger < 1 or finger > 5:
+            return
+        ts = self._last_now_ms if now_ms is None else int(now_ms)
+        idx = finger - 1
+        f = self.fingers[idx]
+        prev = self._inputs[idx]
+        self._inputs[idx] = bool(high)
+        if not f.configured:
+            return
+        if self.finger_select_mode == "auto" and high and not f.auto_attached:
+            f.auto_attached = True
+            f.left_home_switch = False
+            f.limit_triggered = False
+            f.limit_hit_dir = 0
+            self._recompute_availability(ts, True)
+            return
+        if not high:
+            f.left_home_switch = True
+            if f.limit_triggered:
+                f.limit_triggered = False
+                f.limit_hit_dir = 0
+                self._event("limit_cleared", f.id, ts, "limit switch released")
+            return
+        if not prev and high and f.left_home_switch and f.available:
+            direction = self._infer_limit_direction(f)
+            f.stop()
+            self._gesture_playing = False
+            self._active_gesture = None
+            f.limit_triggered = True
+            f.limit_hit_dir = direction
+            self._event(
+                "limit_triggered",
+                f.id,
+                ts,
+                "limit switch triggered; motion stopped" if direction != 0 else "limit switch triggered while idle",
+            )
 
     # -- helpers ----------------------------------------------------------
     def _finger_index(self, value: Any) -> Tuple[Optional[int], Optional[str]]:
@@ -443,11 +538,18 @@ class SimulatedHand:
         applied = 0
         first_code: Optional[str] = None
         for f, frac in zip(self.fingers, fractions):
+            if not f.available:
+                continue
             if not f.controllable:
                 if first_code is None:
                     first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
                 continue
-            f.set_target(f.angle_for_fraction(float(frac)))
+            target = f.angle_for_fraction(float(frac))
+            if self._limit_blocks_move(f, target):
+                if first_code is None:
+                    first_code = "LIMIT_VIOLATION"
+                continue
+            f.set_target(target)
             applied += 1
         if applied == 0:
             return 0, first_code or "NOT_READY"
@@ -457,11 +559,18 @@ class SimulatedHand:
         applied = 0
         first_code: Optional[str] = None
         for f, angle in zip(self.fingers, targets):
+            if not f.available:
+                continue
             if not f.controllable:
                 if first_code is None:
                     first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
                 continue
-            f.set_target(float(angle))
+            target = float(angle)
+            if self._limit_blocks_move(f, target):
+                if first_code is None:
+                    first_code = "LIMIT_VIOLATION"
+                continue
+            f.set_target(target)
             applied += 1
         if applied == 0:
             return 0, first_code or "NOT_READY"
@@ -471,6 +580,7 @@ class SimulatedHand:
     def handle_command(self, msg: Dict[str, Any], now_ms: Optional[int] = None) -> Dict[str, Any]:
         if now_ms is None:
             now_ms = int(time.monotonic() * 1000)
+        self._last_now_ms = int(now_ms)
         if not isinstance(msg, dict):
             return self._err({}, "", "INVALID_JSON", "message must be a JSON object")
         if "id" in msg and not _is_int(msg["id"]):
@@ -553,6 +663,42 @@ class SimulatedHand:
                 self._event("mode_change", 0, now_ms, f"mode -> {mode}")
             return self._ok(msg, command)
 
+        if command == "SET_FINGER_MODE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            fmode = msg.get("mode")
+            if not isinstance(fmode, str) or fmode.lower() not in ("auto", "manual"):
+                return self._err(msg, command, "INVALID_ARGUMENT", "mode must be auto or manual")
+            self.finger_select_mode = fmode.lower()
+            self._recompute_availability(int(now_ms), True)
+            return self._ok(msg, command, self._available_count())
+
+        if command == "SET_FINGER_SELECTION":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            selected = msg.get("fingers")
+            if not isinstance(selected, list) or len(selected) != 5 or not all(isinstance(v, bool) for v in selected):
+                return self._err(msg, command, "INVALID_ARGUMENT", "fingers must be an array of 5 booleans")
+            for f, sel in zip(self.fingers, selected):
+                f.manual_selected = bool(f.configured and sel)
+            self.finger_select_mode = "manual"
+            self._recompute_availability(int(now_ms), True)
+            return self._ok(msg, command, self._available_count())
+
+        if command == "RESCAN_FINGERS":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            self.finger_select_mode = "auto"
+            for i, f in enumerate(self.fingers):
+                present = bool(f.configured and self._inputs[i])
+                f.auto_attached = present
+                f.limit_triggered = False
+                f.limit_hit_dir = 0
+                f.left_home_switch = not present
+            self._recompute_availability(int(now_ms), False)
+            self._event("finger_presence", 0, now_ms, f"auto scan attached {self._available_count()}/5")
+            return self._ok(msg, command, self._available_count())
+
         # E-stop has priority over every motion/playback command, matching the
         # firmware's requireMotion() check (FAULT_ACTIVE, not WRONG_MODE).
         if self.estop and command in ("SET_POSITION", "SET_POSITIONS", "JOG", "OPEN", "CLOSE",
@@ -568,6 +714,8 @@ class SimulatedHand:
             if not self._allows(self.mode, source, "motion"):
                 return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
             f = self.fingers[finger]
+            if not f.available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             if f.fault:
                 return self._err(msg, command, "FAULT_ACTIVE", "finger fault active")
             if not f.controllable:
@@ -575,6 +723,8 @@ class SimulatedHand:
             pos = float(msg["position"])
             if pos < f.min_angle or pos > f.max_angle:
                 return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
+            if self._limit_blocks_move(f, pos):
+                return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
             f.set_target(pos)
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, pos)
@@ -586,11 +736,13 @@ class SimulatedHand:
             if not self._allows(self.mode, source, "motion"):
                 return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
             for f, pos in zip(self.fingers, positions):
+                if not f.available:
+                    continue
                 if float(pos) < f.min_angle or float(pos) > f.max_angle:
                     return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
             applied, code = self._apply_pose_targets([float(p) for p in positions])
             if applied == 0:
-                return self._err(msg, command, code or "DISABLED", "no finger accepted the command")
+                return self._err(msg, command, code or "NOT_READY", "no finger accepted the command")
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, applied)
 
@@ -601,6 +753,8 @@ class SimulatedHand:
             if not self._allows(self.mode, source, "motion"):
                 return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
             f = self.fingers[finger]
+            if not f.available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             if f.fault:
                 return self._err(msg, command, "FAULT_ACTIVE", "finger fault active")
             if not f.controllable:
@@ -609,6 +763,8 @@ class SimulatedHand:
             if abs(delta) > 180.0:
                 return self._err(msg, command, "OUT_OF_RANGE", "jog delta is too large")
             goal = _clamp(f.target + delta, f.min_angle, f.max_angle)
+            if self._limit_blocks_move(f, goal):
+                return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
             f.set_target(goal)
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, goal)
@@ -620,19 +776,28 @@ class SimulatedHand:
                 return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
             if not self._allows(self.mode, source, "motion"):
                 return self._err(msg, command, "WRONG_MODE", "command source is not active in this mode")
+            if finger_val > 0 and not self.fingers[finger_val - 1].available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             indices = range(5) if finger_val == 0 else [finger_val - 1]
             applied = 0
             first_code: Optional[str] = None
             for i in indices:
                 f = self.fingers[i]
+                if not f.available:
+                    continue
                 if not f.controllable:
                     if first_code is None:
                         first_code = "FAULT_ACTIVE" if f.fault else "DISABLED"
                     continue
-                f.set_target(f.open_angle if is_open else f.closed_angle)
+                target = f.open_angle if is_open else f.closed_angle
+                if self._limit_blocks_move(f, target):
+                    if first_code is None:
+                        first_code = "LIMIT_VIOLATION"
+                    continue
+                f.set_target(target)
                 applied += 1
             if applied == 0:
-                return self._err(msg, command, first_code or "DISABLED", "no finger is enabled")
+                return self._err(msg, command, first_code or "NOT_READY", "no finger is enabled")
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, applied)
 
@@ -692,11 +857,15 @@ class SimulatedHand:
             finger_val = msg.get("finger", 0)
             if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
                 return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            if finger_val > 0 and not self.fingers[finger_val - 1].available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             indices = range(5) if finger_val == 0 else [finger_val - 1]
             applied = 0
             first_code: Optional[str] = None
             for i in indices:
                 f = self.fingers[i]
+                if not f.available:
+                    continue
                 if f.fault:
                     if first_code is None:
                         first_code = "FAULT_ACTIVE"
@@ -714,8 +883,12 @@ class SimulatedHand:
             finger_val = msg.get("finger", 0)
             if not _is_int(finger_val) or finger_val < 0 or finger_val > 5:
                 return self._err(msg, command, "INVALID_ARGUMENT", "finger must be an integer 0..5")
+            if finger_val > 0 and not self.fingers[finger_val - 1].available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             indices = range(5) if finger_val == 0 else [finger_val - 1]
             for i in indices:
+                if not self.fingers[i].available:
+                    continue
                 self._disable_finger(self.fingers[i], hold=(command == "DISABLE"))
             if command == "RELAX":
                 self._finish_gesture(now_ms)
@@ -755,6 +928,8 @@ class SimulatedHand:
             if source not in ("manual", "system"):
                 return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
             f = self.fingers[finger]
+            if not f.available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             if f.fault or not f.controllable:
                 return self._err(msg, command, "FAULT_ACTIVE" if f.fault else "DISABLED", "finger is not controllable")
             speed = float(msg["speed"])
@@ -781,6 +956,8 @@ class SimulatedHand:
             if source not in ("manual", "system"):
                 return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
             f = self.fingers[finger]
+            if not f.available:
+                return self._err(msg, command, "NOT_READY", "finger is not attached")
             if f.fault or not f.controllable:
                 return self._err(msg, command, "FAULT_ACTIVE" if f.fault else "DISABLED", "finger is not controllable")
             f.profile = profile
@@ -840,6 +1017,8 @@ class SimulatedHand:
         if not self._allows(self.mode, source, "calibration"):
             return self._err(msg, command, "WRONG_MODE", "calibration needs CALIBRATION mode")
         f = self.fingers[finger]
+        if not f.available:
+            return self._err(msg, command, "NOT_READY", "finger is not attached")
         if action in ("set_open", "set_closed"):
             if action == "set_open":
                 f.open_angle = f.position
@@ -909,6 +1088,8 @@ class SimulatedHand:
             "mcu": "software simulation",
             "board": "Simulated five-finger hand",
             "finger_count": 5,
+            "finger_select_mode": self.finger_select_mode,
+            "attached_fingers": self._available_count(),
             "adc": {"resolution_bits": 12, "full_scale_volts": ADC_FULL_SCALE,
                     "attenuation_db": 6.0, "max_count": 4095},
             "wiring": {"shunt_bank_ohms": SHUNT_OHMS, "cs_series_ohms": 1000.0,
@@ -927,7 +1108,18 @@ class SimulatedHand:
             return
         dt_s = min(dt_s, 0.1)
         for f in self.fingers:
+            if not f.available:
+                f._last_motion_dir = 0
+                continue
+            before_pos = f.position
             f.update_motion(dt_s)
+            moved = f.position - before_pos
+            if moved > 1e-4:
+                f._last_motion_dir = 1
+            elif moved < -1e-4:
+                f._last_motion_dir = -1
+            elif not f.moving:
+                f._last_motion_dir = 0
             for event_name, message in f.update_current(dt_s, now_ms):
                 self._event(event_name, f.id, now_ms, message)
 
@@ -954,12 +1146,44 @@ class SimulatedHand:
     def telemetry(self, now_ms: int) -> Dict[str, Any]:
         fingers = []
         for f in self.fingers:
+            if not f.available:
+                fingers.append({
+                    "id": f.id,
+                    "name": f.name,
+                    "configured": f.configured,
+                    "attached": f.auto_attached,
+                    "selected": f.manual_selected,
+                    "available": False,
+                    "enabled": False,
+                    "relaxed": True,
+                    "fault": not f.configured,
+                    "fault_code": "NONE" if f.configured else "NOT_READY",
+                    "calibrated": False,
+                    "calibration_status": "detached" if f.configured else "unavailable",
+                    "contact_detected": False,
+                    "overcurrent_warning": False,
+                    "limit_switch": bool(self._inputs[f.id - 1]),
+                    "limit_triggered": False,
+                    "limit_direction": 0,
+                    "commanded_position": 0.0,
+                    "estimated_position": 0.0,
+                    "target_position": 0.0,
+                    "current": 0.0,
+                    "estimated_force_n": None,
+                    "servo_gpio": f.cfg["servo_gpio"],
+                    "current_gpio": f.cfg["current_gpio"],
+                    "input_gpio": f.cfg["input_gpio"],
+                })
+                continue
             force = None
             if f.force_calibrated:
                 force = max(0.0, f.force_n_per_a * f.current + f.force_offset_n)
             fingers.append({
                 "id": f.id,
                 "name": f.name,
+                "configured": f.configured,
+                "attached": f.auto_attached,
+                "selected": f.manual_selected,
                 "available": True,
                 "enabled": f.enabled,
                 "relaxed": f.relaxed,
@@ -972,6 +1196,9 @@ class SimulatedHand:
                 "baseline_calibrated": f.baseline_calibrated,
                 "contact_detected": f.contact,
                 "overcurrent_warning": f.warning,
+                "limit_switch": bool(self._inputs[f.id - 1]),
+                "limit_triggered": f.limit_triggered,
+                "limit_direction": f.limit_hit_dir,
                 "moving": f.moving,
                 "commanded_position": round(f.position, 4),
                 "estimated_position": round(f.position, 4),
@@ -1016,7 +1243,9 @@ class SimulatedHand:
             "camera_loss_behavior": self.safe_behavior,
             "gesture_playing": self._gesture_playing,
             "active_gesture": self._active_gesture or "",
-            "configured_fingers": 5,
+            "finger_select_mode": self.finger_select_mode,
+            "attached_fingers": self._available_count(),
+            "configured_fingers": self._configured_count(),
             "position_feedback_available": False,
             "position_feedback_source": "none",
             "inputs": list(self._inputs),

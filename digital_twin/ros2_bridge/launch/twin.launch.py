@@ -17,22 +17,26 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
+def _pick_pair(base: Path) -> tuple[Path, Path, Path]:
+    imp_urdf = base / "robot_description" / "imported" / "active.urdf"
+    imp_map = base / "imported_joint_mapping.yaml"
+    if imp_urdf.is_file() and imp_map.is_file():
+        return imp_urdf, imp_map, base / "robot_description" / "config" / "twin.rviz"
+    return (
+        base / "robot_description" / "urdf" / "modular_hand.urdf",
+        base / "joint_mapping.yaml",
+        base / "robot_description" / "config" / "twin.rviz",
+    )
+
+
 def _source_paths() -> tuple[Path, Path, Path]:
     here = Path(__file__).resolve()
     # Source tree: digital_twin/ros2_bridge/launch/twin.launch.py
     for base in here.parents:
         if (base / "joint_mapping.yaml").is_file() and (base / "robot_description").is_dir():
-            return (
-                base / "robot_description" / "urdf" / "modular_hand.urdf",
-                base / "joint_mapping.yaml",
-                base / "robot_description" / "config" / "twin.rviz",
-            )
+            return _pick_pair(base)
     fallback = Path.cwd() / "digital_twin"
-    return (
-        fallback / "robot_description" / "urdf" / "modular_hand.urdf",
-        fallback / "joint_mapping.yaml",
-        fallback / "robot_description" / "config" / "twin.rviz",
-    )
+    return _pick_pair(fallback)
 
 
 def _launch_setup(context, *args, **kwargs):

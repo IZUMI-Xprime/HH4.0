@@ -801,4 +801,55 @@ def test_vision_app_opens_camera_only_in_camera_mode(monkeypatch):
     assert fake_source.close_count == 2
 
 
+def test_3d_flexion_accuracy_left_right_mirrored_and_splay_invariance():
+    from finger_angle import synthetic_hand_from_flexions
+
+    # 1. Monotonic linear response across 0%, 50%, 100% for both Right and Left hands.
+    for hand in ("Right", "Left"):
+        _, w0 = synthetic_hand_3d(0.0, handedness=hand)
+        _, w50 = synthetic_hand_3d(0.5, handedness=hand)
+        _, w100 = synthetic_hand_3d(1.0, handedness=hand)
+
+        a0 = calculate_joint_angles(w0, handedness=hand)
+        a50 = calculate_joint_angles(w50, handedness=hand)
+        a100 = calculate_joint_angles(w100, handedness=hand)
+        assert a0["thumb"]["opposition"] < a50["thumb"]["opposition"] < a100["thumb"]["opposition"]
+        for name in FINGER_NAMES:
+            assert a0[name]["flexion"] < 0.08
+            assert 0.35 <= a50[name]["flexion"] <= 0.65
+            assert a100[name]["flexion"] > 0.80
+
+    # 2. Selfie mirror reflection preserves wrist RPY (~0 deg) and thumb opposition when mirrored=True.
+    _, world_r = synthetic_hand_3d(0.6, handedness="Right")
+    mirrored_r = world_r.copy()
+    mirrored_r[:, 0] *= -1.0
+    wf_m = compute_wrist_frame(mirrored_r, handedness="Right", mirrored=True)
+    assert wf_m.valid and not wf_m.occluded
+    assert abs(wf_m.pitch_deg) < 5.0 and abs(wf_m.roll_deg) < 5.0 and abs(wf_m.yaw_deg) < 5.0
+    assert np.allclose(
+        finger_flexions(mirrored_r, handedness="Right", wrist_frame=wf_m),
+        finger_flexions(world_r, handedness="Right"),
+        atol=1e-4,
+    )
+
+    # 3. 3D wrist rotation invariance: rotating the hand (+/-25 deg) preserves flexions.
+    _, world_base = synthetic_hand_from_flexions([0.9, 0.0, 0.9, 0.9, 0.9])  # POINTING
+    _, world_rot = synthetic_hand_from_flexions(
+        [0.9, 0.0, 0.9, 0.9, 0.9], pitch_deg=22.0, roll_deg=-18.0, yaw_deg=25.0
+    )
+    f_base = finger_flexions(world_base)
+    f_rot = finger_flexions(world_rot)
+    assert np.allclose(f_base, f_rot, atol=0.02)
+    assert f_rot[1] < 0.15 and all(f_rot[k] > 0.75 for k in (0, 2, 3, 4))
+
+    # 4. Lateral finger splay (abduction in palm plane) does NOT falsely register as closing.
+    _, splayed = synthetic_hand_3d(0.0, handedness="Right")
+    # Splay Little phalanges radially/ulnarly in palm plane without out-of-plane curl.
+    for k in range(1, 4):
+        splayed[17 + k, 0] += 0.015 * k
+    flex_splayed = calculate_joint_angles(splayed, handedness="Right")
+    assert flex_splayed["little"]["flexion"] < 0.08
+
+
+
 

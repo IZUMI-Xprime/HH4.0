@@ -91,6 +91,32 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 .placeholder-title { font-size: 12px; font-weight: 650; color: var(--amber); margin-bottom: 4px; }
 .placeholder-card p { margin: 4px 0 0; font-size: 11px; line-height: 1.45; color: #4a3a1c; }
 .placeholder-card code { font-family: var(--mono); font-size: 10px; color: #6b4100; overflow-wrap: anywhere; }
+.placeholder-card.is-imported { border-color: #b7d8c4; background: var(--green-soft); }
+.placeholder-card.is-imported .placeholder-title { color: var(--green); }
+.placeholder-card.is-imported p { color: #19472c; }
+
+.import-block { border-top: 1px solid var(--border-soft); padding-top: 9px; margin-bottom: 11px; }
+.import-block h3 { margin: 0 0 6px; font-size: 12px; font-weight: 650; color: var(--muted); }
+.import-btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px; }
+.btn-twin {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 5px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-twin:hover:not(:disabled) { background: #e9edf2; }
+.btn-twin:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-twin-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-twin-primary:hover:not(:disabled) { background: #094c8e; }
+.import-note { font-size: 10.5px; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
+.import-status { font-size: 10.5px; min-height: 14px; color: var(--muted); line-height: 1.35; overflow-wrap: anywhere; }
+.import-status.ok { color: var(--green); }
+.import-status.err { color: var(--red); }
 
 .legend-block { margin-bottom: 12px; }
 .legend-block h3 { margin: 0 0 6px; font-size: 12px; font-weight: 650; color: var(--muted); }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Robotic Hand Workbench</title>
-  <link rel="stylesheet" href="styles.css?v=13">
+  <link rel="stylesheet" href="styles.css?v=14">
 </head>
 <body>
   <header class="topbar">
@@ -85,6 +85,22 @@
         </select>
       </div>
 
+      <div class="strip-group">
+        <span class="strip-label">Fingers</span>
+        <div class="segmented" id="finger-mode-segmented" role="group" aria-label="Finger detection mode">
+          <button type="button" id="btn-finger-mode-auto" class="active" data-finger-mode="auto">Auto</button>
+          <button type="button" id="btn-finger-mode-manual" data-finger-mode="manual">Manual</button>
+        </div>
+        <button id="btn-rescan-fingers" class="btn btn-sm" type="button" title="Scan I1..I5 active-LOW limit switches">Rescan</button>
+        <div class="finger-toggles hidden" id="manual-finger-toggles" role="group" aria-label="Manual finger selection">
+          <button type="button" class="btn-finger-slot" data-finger-slot="1" title="Thumb (I1 / D8)">1</button>
+          <button type="button" class="btn-finger-slot" data-finger-slot="2" title="Index (I2 / D6)">2</button>
+          <button type="button" class="btn-finger-slot" data-finger-slot="3" title="Middle (I3 / RX)">3</button>
+          <button type="button" class="btn-finger-slot" data-finger-slot="4" title="Ring (I4 / D18)">4</button>
+          <button type="button" class="btn-finger-slot" data-finger-slot="5" title="Little (I5 / D14)">5</button>
+        </div>
+      </div>
+
       <div class="strip-links">
         <a href="/twin/" target="_blank" rel="noopener">3D Twin</a>
         <a href="/docs" target="_blank" rel="noopener">API</a>
@@ -94,6 +110,10 @@
     <section id="finger-grid" class="finger-grid" aria-live="polite" aria-label="Five finger controllers">
       <div class="loading-card">Connecting to controller…</div>
     </section>
+    <div id="empty-fingers-notice" class="empty-fingers-notice hidden">
+      <strong>No fingers detected</strong>
+      <span>No active-LOW switch seen on <code>I1..I5</code> in Auto mode. Plug in a finger switch and click <strong>Rescan</strong>, or switch <strong>Fingers</strong> to <strong>Manual</strong> to select outputs directly.</span>
+    </div>
 
     <section class="bottom-drawer" aria-label="Workbench drawer">
       <div class="drawer-bar">
@@ -186,6 +206,6 @@
   </main>
 
   <div id="toast-stack" class="toast-stack" aria-live="assertive"></div>
-  <script src="app.js?v=13" defer></script>
+  <script src="app.js?v=14" defer></script>
 </body>
 </html>

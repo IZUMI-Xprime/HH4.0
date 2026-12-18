@@ -240,5 +240,81 @@ def test_ros_bridge_package_and_browser_assets_exist():
     twin_js = (visual / "twin.js").read_text(encoding="utf-8")
     assert "/ws/twin" in twin_js
     assert "/api/twin/mapping" in twin_js
+    assert "/api/twin/urdf" in twin_js
     assert "finger_id ?? f.id" in twin_js
     assert "SIMULATED DATA" in twin_js
+
+
+def test_urdf_importer_parses_chains_meshes_and_rejects_bad_inputs(tmp_path):
+    from digital_twin.urdf_importer import (
+        UrdfImportError,
+        build_joint_mapping_from_urdf,
+        import_urdf_bundle,
+        parse_urdf_summary,
+        reset_imported_urdf,
+    )
+
+    sample_urdf = """<?xml version="1.0"?>
+    <robot name="cad_hand">
+      <link name="palm_base"><visual><geometry><mesh filename="package://cad_hand/meshes/palm.stl"/></geometry></visual></link>
+      <link name="index_prox"><visual><geometry><box size="0.04 0.015 0.015"/></geometry></visual></link>
+      <link name="index_dist"><visual><geometry><mesh filename="../meshes/distal.obj"/></geometry></visual></link>
+      <link name="thumb_link"><visual><geometry><cylinder radius="0.008" length="0.04"/></geometry></visual></link>
+      <joint name="index_mcp" type="revolute">
+        <parent link="palm_base"/><child link="index_prox"/>
+        <origin xyz="0.04 0.02 0" rpy="0 0 0"/><axis xyz="0 1 0"/>
+        <limit lower="0.0" upper="1.4" effort="0.5" velocity="2.0"/>
+      </joint>
+      <joint name="distal_curl" type="revolute">
+        <parent link="index_prox"/><child link="index_dist"/>
+        <origin xyz="0.04 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/>
+        <limit lower="0.0" upper="1.2" effort="0.5" velocity="2.0"/>
+      </joint>
+      <joint name="thumb_flex" type="revolute">
+        <parent link="palm_base"/><child link="thumb_link"/>
+        <origin xyz="0.01 0.04 0" rpy="0 0 0.4"/><axis xyz="0 1 0"/>
+        <limit lower="-0.5" upper="1.1" effort="0.5" velocity="2.0"/>
+      </joint>
+    </robot>"""
+
+    summary = parse_urdf_summary(sample_urdf, available_meshes=["palm.stl"])
+    assert summary["robot_name"] == "cad_hand"
+    assert summary["base_frame"] == "palm_base"
+    assert summary["link_count"] == 4
+    assert summary["movable_joint_count"] == 3
+    assert summary["resolved_meshes"] == ["palm.stl"]
+    assert summary["missing_meshes"] == ["distal.obj"]
+
+    mapping, _ = build_joint_mapping_from_urdf(sample_urdf, "robot_description/imported/active.urdf")
+    by_j = {j["joint_name"]: j for j in mapping["joints"]}
+    assert by_j["index_mcp"]["finger_id"] == 2
+    # Inherited parent chain index_prox -> index_dist classifies distal_curl under finger 2.
+    assert by_j["distal_curl"]["finger_id"] == 2
+    assert by_j["thumb_flex"]["finger_id"] == 1
+
+    # Stage full bundle in isolated tmp twin directory.
+    (tmp_path / "robot_description" / "urdf").mkdir(parents=True)
+    (tmp_path / "robot_description" / "urdf" / "modular_hand.urdf").write_text(URDF_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "joint_mapping.yaml").write_text(MAPPING_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+
+    staged = import_urdf_bundle(
+        sample_urdf,
+        meshes=[("palm.stl", b"solid empty\nendsolid empty\n"), ("distal.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")],
+        twin_dir=tmp_path,
+    )
+    assert staged["imported"] is True
+    assert staged["summary"]["missing_meshes"] == []
+    assert (tmp_path / "robot_description" / "imported" / "active.urdf").is_file()
+    assert (tmp_path / "robot_description" / "imported" / "meshes" / "palm.stl").is_file()
+
+    mapper = JointMapper(staged["mapping_path"])
+    assert not mapper.placeholder and mapper.base_frame == "palm_base"
+
+    restored = reset_imported_urdf(twin_dir=tmp_path)
+    assert restored["imported"] is False
+    assert not (tmp_path / "imported_joint_mapping.yaml").exists()
+
+    with pytest.raises(UrdfImportError):
+        parse_urdf_summary('<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="x"><link name="a"/></robot>')
+    with pytest.raises(UrdfImportError):
+        import_urdf_bundle(sample_urdf, meshes=[("../../evil.stl", b"data")], twin_dir=tmp_path)
