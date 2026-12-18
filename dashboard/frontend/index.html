@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Robotic Hand Workbench</title>
-  <link rel="stylesheet" href="styles.css?v=14">
+  <link rel="stylesheet" href="styles.css?v=15">
 </head>
 <body>
   <header class="topbar">
@@ -38,9 +38,56 @@
     </div>
   </header>
 
+  <section class="command-strip connection-strip" aria-label="Controller connection settings">
+    <div class="strip-group">
+      <span class="strip-label">Connection</span>
+      <div class="segmented" id="link-mode-segmented" role="group" aria-label="Controller transport">
+        <button type="button" data-link-mode="simulate" class="active">Simulate</button>
+        <button type="button" data-link-mode="serial">Serial</button>
+        <button type="button" data-link-mode="tcp">Wi-Fi</button>
+      </div>
+    </div>
+
+    <div class="strip-group link-fields hidden" id="link-serial-fields">
+      <label class="strip-label" for="input-serial-port">Port</label>
+      <input id="input-serial-port" class="text-input link-port-input" type="text" list="serial-port-list" value="COM5" placeholder="COM5 or /dev/ttyUSB0" aria-label="Serial COM port">
+      <datalist id="serial-port-list"></datalist>
+      <button id="btn-refresh-ports" class="btn btn-sm" type="button" title="Scan available serial COM ports">Scan</button>
+      <label class="strip-label" for="select-serial-baud">Baud</label>
+      <select id="select-serial-baud" class="select" aria-label="Serial baud rate">
+        <option value="115200">115200</option>
+        <option value="230400">230400</option>
+        <option value="460800">460800</option>
+        <option value="921600">921600</option>
+        <option value="57600">57600</option>
+        <option value="9600">9600</option>
+      </select>
+    </div>
+
+    <div class="strip-group link-fields hidden" id="link-tcp-fields">
+      <label class="strip-label" for="input-tcp-host">Wi-Fi IP</label>
+      <input id="input-tcp-host" class="text-input link-ip-input" type="text" value="192.168.4.50" placeholder="192.168.4.50" aria-label="Controller Wi-Fi IP address">
+      <label class="strip-label" for="input-tcp-port">Port</label>
+      <input id="input-tcp-port" class="num-input link-tcp-port-input" type="number" min="1" max="65535" step="1" value="8765" aria-label="Controller TCP port">
+    </div>
+
+    <div class="strip-group" id="link-sim-note">
+      <span class="hint-inline">Software simulator (no hardware required)</span>
+    </div>
+
+    <div class="strip-group">
+      <button id="btn-connect-link" class="btn btn-primary btn-action" type="button">Use Simulator</button>
+    </div>
+
+    <div class="strip-group link-meta">
+      <span id="link-status-detail" class="link-status-detail">Software simulation (no hardware)</span>
+    </div>
+  </section>
+
   <div id="banners" class="banners" aria-live="polite"></div>
 
   <main class="workbench">
+
     <section class="command-strip" aria-label="Mode and global controls">
       <div class="strip-group">
         <span class="strip-label">Mode</span>
@@ -206,6 +253,6 @@
   </main>
 
   <div id="toast-stack" class="toast-stack" aria-live="assertive"></div>
-  <script src="app.js?v=14" defer></script>
+  <script src="app.js?v=15" defer></script>
 </body>
 </html>

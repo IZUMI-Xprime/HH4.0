@@ -757,18 +757,30 @@ def test_gesture_poses_library_and_rest_persistence(backend):
     assert client.post("/api/command", json={"command": "NOPE"}).json()["code"] == "UNKNOWN_COMMAND"
 
 
-def test_twin_read_only_feed_mapping_and_static_assets(backend):
+def test_twin_read_only_feed_mapping_and_static_assets(backend, tmp_path):
+    import shutil
+    from digital_twin.urdf_importer import reset_imported_urdf
+
+    # Verify placeholder baseline on a clean twin directory copy.
+    twin_copy = tmp_path / "digital_twin_placeholder"
+    shutil.copytree(REPO_ROOT / "digital_twin", twin_copy)
+    reset_imported_urdf(twin_copy)
+    ph_app = make_app(BackendSettings(mode="simulate", data_dir=tmp_path / "ph_data", log_enabled=False, twin_dir=twin_copy))
+    with TestClient(ph_app) as ph_client:
+        info = ph_client.get("/api/twin/mapping").json()
+        mapping = info["mapping"]
+        assert mapping["base_frame"] == "hand_base"
+        assert mapping["placeholder"] is True
+        assert len(mapping["joints"]) == 5
+        assert info["simulated"] is True
+        assert [j["joint_name"] for j in mapping["joints"]] == [
+            "thumb_joint", "index_joint", "middle_joint", "ring_joint", "little_joint"
+        ]
+
     client, app = backend
-    # REST mapping config.
-    info = client.get("/api/twin/mapping").json()
-    mapping = info["mapping"]
-    assert mapping["base_frame"] == "hand_base"
-    assert mapping["placeholder"] is True
-    assert len(mapping["joints"]) == 5
-    assert info["simulated"] is True
-    assert [j["joint_name"] for j in mapping["joints"]] == [
-        "thumb_joint", "index_joint", "middle_joint", "ring_joint", "little_joint"
-    ]
+    live_info = client.get("/api/twin/mapping").json()
+    assert live_info["simulated"] is True
+    assert len(live_info["mapping"]["joints"]) >= 5
     # Static browser twin assets.
     html = client.get("/twin/")
     assert html.status_code == 200 and "digital twin" in html.text.lower()
@@ -843,11 +855,12 @@ def test_finger_selection_limit_switch_and_workbench_assets(backend):
     client, app = backend
     sim = app.state.device.sim
 
-    # Frontend exposes new auto/manual finger selector & ?v=14 assets.
+    # Frontend exposes finger selector, connection bar & ?v=15 assets.
     idx = client.get("/")
     assert idx.status_code == 200
-    assert "styles.css?v=14" in idx.text and "app.js?v=14" in idx.text
+    assert "styles.css?v=15" in idx.text and "app.js?v=15" in idx.text
     assert 'id="finger-mode-segmented"' in idx.text and 'id="manual-finger-toggles"' in idx.text
+    assert 'id="link-mode-segmented"' in idx.text and 'id="input-serial-port"' in idx.text and 'id="input-tcp-host"' in idx.text
     assert 'data-role="limit-pill"' in client.get("/app.js").text
 
     # Simulate physical I2 & I4 active-LOW and rescan in Auto mode.
@@ -884,9 +897,11 @@ def test_finger_selection_limit_switch_and_workbench_assets(backend):
 
 def test_twin_urdf_import_and_reset_endpoints(tmp_path):
     import shutil
+    from digital_twin.urdf_importer import reset_imported_urdf
 
     twin_copy = tmp_path / "digital_twin"
     shutil.copytree(REPO_ROOT / "digital_twin", twin_copy)
+    reset_imported_urdf(twin_copy)
     settings = BackendSettings(mode="simulate", data_dir=tmp_path / "data", log_enabled=False, twin_dir=twin_copy)
     app = make_app(settings)
     with TestClient(app) as client:
@@ -921,3 +936,98 @@ def test_twin_urdf_import_and_reset_endpoints(tmp_path):
         rst = client.post("/api/twin/reset")
         assert rst.status_code == 200 and rst.json()["imported"] is False
         assert client.get("/api/twin/mapping").json()["imported"] is False
+
+
+def test_device_runtime_connection_switching(backend):
+    import socket
+    import threading
+
+    client, _app = backend
+
+    info = client.get("/api/device")
+    assert info.status_code == 200
+    body = info.json()
+    assert body["device"]["mode"] == "simulate"
+    assert body["device"]["simulated"] is True
+    assert body["device"]["serial_port"] == "COM5"
+    assert body["device"]["tcp_host"] == "192.168.4.50"
+    assert body["device"]["tcp_port"] == 8765
+    assert isinstance(body["serial_ports"], list)
+
+    # Reject invalid parameters cleanly.
+    assert client.post("/api/device/connect", json={"mode": "bluetooth"}).status_code == 400
+    assert client.post("/api/device/connect", json={"mode": "serial", "serial_port": "  "}).status_code == 400
+    assert client.post("/api/device/connect", json={"mode": "tcp", "tcp_host": "bad host"}).status_code == 400
+    assert client.post("/api/device/connect", json={"mode": "tcp", "tcp_host": "127.0.0.1", "tcp_port": 70000}).status_code == 400
+
+    # Spin up a tiny loopback TCP device sending valid telemetry on connect.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    tcp_port = srv.getsockname()[1]
+    stop_evt = threading.Event()
+    accepted = []
+
+    def serve_once():
+        srv.settimeout(2.0)
+        try:
+            conn, _ = srv.accept()
+            accepted.append(conn)
+            fake_tlm = {
+                "type": "telemetry",
+                "simulated": False,
+                "mode": "SAFE",
+                "estop": False,
+                "firmware": "1.0.0-hw",
+                "fingers": [{"id": i, "available": True, "enabled": False, "position": 150.0,
+                             "commanded_position": 150.0, "target_position": 150.0} for i in range(1, 6)],
+            }
+            conn.sendall((json.dumps(fake_tlm) + "\n").encode("utf-8"))
+            while not stop_evt.is_set():
+                time.sleep(0.05)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=serve_once, daemon=True)
+    t.start()
+    try:
+        sw = client.post(
+            "/api/device/connect",
+            json={"mode": "wifi", "tcp_host": "127.0.0.1", "tcp_port": tcp_port},
+        )
+        assert sw.status_code == 200, sw.text
+        wait_until(lambda: client.get("/api/device").json()["device"]["connected"] is True, timeout=3.0)
+        dev = client.get("/api/device").json()["device"]
+        assert dev["mode"] == "tcp"
+        assert dev["simulated"] is False
+        assert dev["tcp_host"] == "127.0.0.1"
+        assert dev["tcp_port"] == tcp_port
+        wait_until(lambda: (client.get("/api/telemetry").json()["data"] or {}).get("firmware") == "1.0.0-hw", timeout=2.0)
+    finally:
+        stop_evt.set()
+        for conn in accepted:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        srv.close()
+        t.join(timeout=1.0)
+
+    # Switching to an invalid serial port stays non-blocking and reports status safely.
+    sw_ser = client.post(
+        "/api/device/connect",
+        json={"mode": "serial", "serial_port": "COM999", "baud": 230400},
+    )
+    assert sw_ser.status_code == 200
+    assert sw_ser.json()["device"]["mode"] == "serial"
+    assert sw_ser.json()["device"]["serial_port"] == "COM999"
+    assert sw_ser.json()["device"]["baud"] == 230400
+
+    # Switch cleanly back to simulate mode so hardware-free simulation resumes.
+    sw_sim = client.post("/api/device/connect", json={"mode": "simulate"})
+    assert sw_sim.status_code == 200
+    assert sw_sim.json()["device"]["mode"] == "simulate"
+    assert sw_sim.json()["device"]["simulated"] is True
+    assert sw_sim.json()["device"]["connected"] is True
+    tlm_back = wait_telemetry(client, lambda x: x is not None and x.get("simulated") is True, timeout=2.5)
+    assert tlm_back["simulated"] is True

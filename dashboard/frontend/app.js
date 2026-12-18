@@ -30,7 +30,20 @@
     config: null,
     telemetry: null,
     health: null,
-    device: { connected: false, simulated: false, description: "connecting", mode: "simulate" },
+    device: {
+      connected: false,
+      simulated: false,
+      description: "connecting",
+      mode: "simulate",
+      serial_port: "COM5",
+      baud: 115200,
+      tcp_host: "192.168.4.50",
+      tcp_port: 8765,
+      error: "",
+    },
+    linkMode: "simulate",
+    linkSwitching: false,
+    serialPorts: [],
     poses: [],
     gestures: [],
     gestureSignature: "",
@@ -109,11 +122,13 @@
     } else if (!state.wsConnected) {
       items.push(["<strong>Not connected</strong> Trying to reconnect. Commands cannot be sent.", "danger"]);
     } else if (state.device && state.device.connected === false) {
-      items.push(["<strong>Controller offline</strong> The backend is running, but the board link is down.", "danger"]);
+      const desc = state.device.description ? ` (${escapeHtml(state.device.description)})` : "";
+      const err = state.device.error ? `: ${escapeHtml(state.device.error)}` : "";
+      items.push([`<strong>Controller offline${desc}</strong> Check Serial COM port or Wi-Fi IP/port, or switch back to Simulate.${err}`, "danger"]);
     }
     if (t && t.camera_link_lost) {
       const behavior = t.camera_loss_behavior === "stop" ? "motion was stopped" : "holding the last commanded position";
-      items.push([`<strong>Camera link lost</strong> No camera update within the watchdog window, so the hand is ${behavior}.`, "warn"]);
+      items.push([`<strong>Camera link lost</strong> No camera update within the watchdog window, so the hand is ${behavior}. Start <code>python vision/main.py --start-tracking</code> or switch modes.`, "warn"]);
     }
     const faultFingers = t && t.fingers ? t.fingers.filter((f) => f.fault && f.available !== false) : [];
     if (faultFingers.length) {
@@ -260,12 +275,22 @@
       case "telemetry":
         handleTelemetry(frame);
         break;
-      case "device_status":
-        state.device = frame.data || state.device;
-        if (state.device.simulated) state.sim = true;
+      case "device_status": {
+        const prevMode = state.device ? state.device.mode : null;
+        const nextDevice = frame.data || state.device;
+        state.device = nextDevice;
+        state.sim = Boolean(nextDevice && nextDevice.simulated);
+        if (prevMode !== nextDevice.mode) {
+          state.linkMode = nextDevice.mode || "simulate";
+          if (!state.sim) state.telemetry = null;
+        }
+        const footer = $("#footer-fw");
+        if (footer) footer.textContent = state.sim ? "1.0.0-sim" : "1.0.0";
         updateTopChips();
         updateBanners();
+        renderConnectionControls(prevMode !== nextDevice.mode);
         break;
+      }
       case "event":
         handleEvent(frame.data || {});
         break;
@@ -290,6 +315,9 @@
     state.poses = Array.isArray(data.poses) ? data.poses : [];
     state.device = data.device || state.device;
     state.sim = Boolean(state.device && state.device.simulated);
+    state.linkMode = (state.device && state.device.mode) || "simulate";
+    renderConnectionControls(true);
+    refreshSerialPorts(true);
     if (data.log_path) {
       const logEl = $("#summary-log");
       if (logEl) {
@@ -319,7 +347,7 @@
     const text = `${finger}${name}: ${message}`.trim();
     let level = "";
     if (["estop", "finger_fault"].includes(name)) level = "err";
-    else if (["finger_warning", "camera_link_lost", "contact_on", "limit_triggered"].includes(name)) level = "warn";
+    else if (["finger_warning", "camera_link_lost", "contact_on", "limit_triggered", "collision_avoidance"].includes(name)) level = "warn";
     else if (["camera_link_restored", "estop_cleared", "gesture_finished", "contact_off", "mode_change", "limit_cleared", "finger_presence"].includes(name)) level = "ok";
     addEventLine(text, level);
     if (name === "finger_fault") toast("FINGER FAULT", text, "error", 5500);
@@ -341,6 +369,12 @@
   async function ensureMotionMode() {
     const mode = state.telemetry ? state.telemetry.mode : null;
     if (mode === "MANUAL" || mode === "CALIBRATION") return true;
+    return ensureMode("MANUAL");
+  }
+
+  async function ensureEnableMode() {
+    const mode = state.telemetry ? state.telemetry.mode : null;
+    if (mode && mode !== "SAFE") return true;
     return ensureMode("MANUAL");
   }
 
@@ -631,7 +665,7 @@
 
     refs.enable.addEventListener("change", async () => {
       if (refs.enable.checked) {
-        if (!(await ensureMotionMode())) {
+        if (!(await ensureEnableMode())) {
           refs.enable.checked = false;
           return;
         }
@@ -809,6 +843,7 @@
     else if (f.fault) { stateText = "Fault"; stateClass = "badge bad"; }
     else if (f.relaxed) { stateText = "Relaxed"; stateClass = "badge"; }
     else if (!f.enabled) { stateText = "Disabled"; stateClass = "badge"; }
+    else if (f.collision_avoided) { stateText = "Avoiding"; stateClass = "badge info"; }
     else if (f.moving) { stateText = "Moving"; stateClass = "badge info"; }
     else { stateText = "Ready"; stateClass = "badge ok"; }
     refs.state.textContent = stateText;
@@ -1078,18 +1113,209 @@
     ctx.restore();
   }
 
+  function renderConnectionControls(syncInputs = false) {
+    const dev = state.device || {};
+    const selectedMode = state.linkMode || dev.mode || "simulate";
+    $$("#link-mode-segmented button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.linkMode === selectedMode);
+    });
+    const serialFields = $("#link-serial-fields");
+    const tcpFields = $("#link-tcp-fields");
+    const simNote = $("#link-sim-note");
+    if (serialFields) serialFields.classList.toggle("hidden", selectedMode !== "serial");
+    if (tcpFields) tcpFields.classList.toggle("hidden", selectedMode !== "tcp");
+    if (simNote) simNote.classList.toggle("hidden", selectedMode !== "simulate");
+
+    if (syncInputs) {
+      const portInput = $("#input-serial-port");
+      const baudSelect = $("#select-serial-baud");
+      const hostInput = $("#input-tcp-host");
+      const tcpPortInput = $("#input-tcp-port");
+      if (portInput && dev.serial_port && document.activeElement !== portInput) {
+        portInput.value = dev.serial_port;
+      }
+      if (baudSelect && dev.baud && document.activeElement !== baudSelect) {
+        baudSelect.value = String(dev.baud);
+      }
+      if (hostInput && dev.tcp_host && document.activeElement !== hostInput) {
+        hostInput.value = dev.tcp_host;
+      }
+      if (tcpPortInput && dev.tcp_port && document.activeElement !== tcpPortInput) {
+        tcpPortInput.value = String(dev.tcp_port);
+      }
+    }
+
+    const applyBtn = $("#btn-connect-link");
+    if (applyBtn) {
+      applyBtn.disabled = state.linkSwitching;
+      if (state.linkSwitching) {
+        applyBtn.textContent = "Connecting…";
+      } else if (selectedMode === "simulate") {
+        applyBtn.textContent = dev.mode === "simulate" ? "Restart Simulator" : "Use Simulator";
+      } else if (selectedMode === dev.mode && dev.connected === false) {
+        applyBtn.textContent = "Reconnect";
+      } else {
+        applyBtn.textContent = selectedMode === "serial" ? "Connect Serial" : "Connect Wi-Fi";
+      }
+    }
+
+    const detail = $("#link-status-detail");
+    if (detail) {
+      if (!dev.connected && dev.error) {
+        detail.textContent = `${dev.description || dev.mode}: ${dev.error}`;
+        detail.className = "link-status-detail err";
+        detail.title = detail.textContent;
+      } else if (dev.connected && !dev.simulated) {
+        detail.textContent = `Connected: ${dev.description || dev.mode}`;
+        detail.className = "link-status-detail ok";
+        detail.title = detail.textContent;
+      } else {
+        detail.textContent = dev.description || "Software simulation (no hardware)";
+        detail.className = "link-status-detail";
+        detail.title = detail.textContent;
+      }
+    }
+  }
+
+  function updateSerialPortList(ports) {
+    state.serialPorts = Array.isArray(ports) ? ports : [];
+    const listEl = $("#serial-port-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    for (const item of state.serialPorts) {
+      if (!item || !item.device) continue;
+      const opt = document.createElement("option");
+      opt.value = item.device;
+      opt.label = item.description ? `${item.device} — ${item.description}` : item.device;
+      listEl.appendChild(opt);
+    }
+  }
+
+  async function refreshSerialPorts(quiet = false) {
+    try {
+      const res = await fetch("/api/device", { cache: "no-store" });
+      if (!res.ok) return;
+      const body = await res.json();
+      updateSerialPortList(body.serial_ports);
+      if (!quiet) {
+        const count = state.serialPorts.length;
+        const msg = count ? `Found ${count} port(s): ${state.serialPorts.map((p) => p.device).join(", ")}` : "No USB serial ports detected. Type COM port manually.";
+        toast("SERIAL PORTS", msg, count ? "ok" : "info", 3500);
+      }
+    } catch (_err) {
+      // Ignore transient poll errors on initial startup.
+    }
+  }
+
+  async function applyConnectionLink() {
+    if (state.linkSwitching) return;
+    const mode = state.linkMode || "simulate";
+    const payload = { mode };
+    if (mode === "serial") {
+      const serialPort = ($("#input-serial-port")?.value || "").trim();
+      if (!serialPort) {
+        toast("SERIAL PORT REQUIRED", "Enter a serial port such as COM5 or /dev/ttyUSB0.", "error");
+        return;
+      }
+      payload.serial_port = serialPort;
+      payload.baud = Number($("#select-serial-baud")?.value || 115200);
+    } else if (mode === "tcp") {
+      const tcpHost = ($("#input-tcp-host")?.value || "").trim();
+      const tcpPort = Number($("#input-tcp-port")?.value || 8765);
+      if (!tcpHost || /\s/.test(tcpHost)) {
+        toast("INVALID WIFI IP", "Enter a valid controller IP address or hostname.", "error");
+        return;
+      }
+      if (!Number.isInteger(tcpPort) || tcpPort < 1 || tcpPort > 65535) {
+        toast("INVALID TCP PORT", "TCP port must be between 1 and 65535.", "error");
+        return;
+      }
+      payload.tcp_host = tcpHost;
+      payload.tcp_port = tcpPort;
+    }
+
+    state.linkSwitching = true;
+    renderConnectionControls(false);
+    try {
+      const res = await fetch("/api/device/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        toast("LINK CHANGE FAILED", body.detail || `HTTP ${res.status}`, "error");
+        return;
+      }
+      if (Array.isArray(body.serial_ports)) updateSerialPortList(body.serial_ports);
+      state.device = body.device || state.device;
+      state.sim = Boolean(state.device && state.device.simulated);
+      state.linkMode = (state.device && state.device.mode) || mode;
+      if (!state.sim) state.telemetry = null;
+      const footer = $("#footer-fw");
+      if (footer) footer.textContent = state.sim ? "1.0.0-sim" : "1.0.0";
+      updateTopChips();
+      updateBanners();
+      renderConnectionControls(true);
+      if (state.sim) {
+        addEventLine("switched controller link -> Software simulator", "warn");
+        toast("SIMULATOR ACTIVE", "Controller switched to software simulation.", "info");
+      } else if (state.device.connected) {
+        addEventLine(`connected hardware link -> ${state.device.description}`, "ok");
+        toast("HARDWARE CONNECTED", state.device.description, "ok");
+      } else {
+        addEventLine(`connecting hardware link -> ${state.device.description}`, "warn");
+        toast("CONNECTING HARDWARE", `Trying ${state.device.description}…`, "info", 4000);
+      }
+    } catch (err) {
+      toast("LINK CHANGE FAILED", String(err), "error");
+    } finally {
+      state.linkSwitching = false;
+      renderConnectionControls(false);
+    }
+  }
+
   /* ---------------------------------------------------------------------
    * Global controls, modes, grip, E-stop
    * ------------------------------------------------------------------- */
   function bindStaticControls() {
+    $$("#link-mode-segmented button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.linkMode = btn.dataset.linkMode || "simulate";
+        renderConnectionControls(false);
+        if (state.linkMode === "serial") refreshSerialPorts(true);
+      });
+    });
+    const scanBtn = $("#btn-refresh-ports");
+    if (scanBtn) scanBtn.addEventListener("click", () => refreshSerialPorts(false));
+    const connectBtn = $("#btn-connect-link");
+    if (connectBtn) connectBtn.addEventListener("click", applyConnectionLink);
+    ["#input-serial-port", "#input-tcp-host", "#input-tcp-port"].forEach((sel) => {
+      const el = $(sel);
+      if (el) {
+        el.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            applyConnectionLink();
+          }
+        });
+      }
+    });
     $$("#mode-selector button").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const mode = btn.dataset.mode;
         const ok = await setMode(mode);
         if (ok && mode === "CALIBRATION") showCalibrationPanel(true);
-        if (ok && mode === "CAMERA") setDrawerTab("camera");
+        if (ok && mode === "CAMERA") {
+          setDrawerTab("camera");
+          const anyEnabled = state.telemetry && Array.isArray(state.telemetry.fingers)
+            && state.telemetry.fingers.some((f) => f.available !== false && f.enabled);
+          if (!anyEnabled) {
+            toast("CAMERA MODE", "Laptop camera starting. Click Enable (or All -> Enable) to actuate fingers.", "info", 4500);
+          }
+        }
         if (ok && mode === "DIGITAL_TWIN") {
-          toast("DIGITAL TWIN MODE", "Twin mode is read-only for motion. Open /twin/ to view the placeholder 3D hand.", "info", 5000);
+          toast("DIGITAL TWIN MODE", "Twin mode is read-only for motion. Open /twin/ to view the 3D hand.", "info", 5000);
         }
       });
     });
@@ -1162,7 +1388,7 @@
         } else if (action === "relax_all") {
           await sendCommand({ command: "RELAX", source: "manual" });
         } else if (action === "enable_all") {
-          if (!(await ensureMotionMode())) return;
+          if (!(await ensureEnableMode())) return;
           await sendCommand({ command: "ENABLE", source: "manual" });
         } else if (action === "open_all" || action === "close_all") {
           if (!(await ensureMotionMode())) return;
@@ -1553,7 +1779,7 @@
     if (statusBadge) {
       statusBadge.textContent = !inCam
         ? "OFF"
-        : (st.active ? (st.simulated ? "SIMULATED" : "LIVE") : (st.connected ? "CONNECTING" : "OFFLINE"));
+        : (st.active ? (st.simulated ? "SIMULATED" : "LAPTOP CAM LIVE") : (st.connected ? "STARTING CAM" : "OFFLINE"));
       statusBadge.className = `badge ${inCam && st.active ? (st.simulated ? "sim" : "ok") : ""}`.trim();
     }
     if (poseBadge) {
@@ -1650,7 +1876,7 @@
       renderCameraStandby();
     }
     if (window.requestAnimationFrame) {
-      window.requestAnimationFrame(() => state.cards.forEach((c) => drawSparkline(c.id)));
+      window.requestAnimationFrame(() => state.cards.forEach((c) => drawFingerGraph(c)));
     }
   }
 

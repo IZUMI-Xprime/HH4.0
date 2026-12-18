@@ -34,6 +34,19 @@ class DeviceSettings:
     telemetry_period_ms: int = 100
 
 
+def list_serial_ports() -> list[Dict[str, str]]:
+    """Enumerate available serial ports without failing if pyserial is absent."""
+    try:
+        from serial.tools import list_ports
+
+        return [
+            {"device": str(p.device), "description": str(p.description or "")}
+            for p in sorted(list_ports.comports(), key=lambda item: str(item.device))
+        ]
+    except Exception:
+        return []
+
+
 def error_response(command: str, code: str, message: str) -> Dict[str, Any]:
     return {"type": "error", "id": None, "ok": False, "command": command, "code": code, "message": message}
 
@@ -45,13 +58,17 @@ class DeviceManager:
         loop: asyncio.AbstractEventLoop,
         outbound: "asyncio.Queue[Dict[str, Any]]",
         robot_config_path: str | Path,
+        twin_dir: Optional[str | Path] = None,
     ) -> None:
         self.settings = settings
         self.loop = loop
         self.outbound = outbound
         self.robot_config_path = str(robot_config_path)
+        self.twin_dir = twin_dir
         self.simulated = settings.mode == "simulate"
-        self.sim: Optional[SimulatedHand] = SimulatedHand(robot_config_path) if self.simulated else None
+        self.sim: Optional[SimulatedHand] = (
+            SimulatedHand(robot_config_path, twin_dir=twin_dir) if self.simulated else None
+        )
         self.latest_telemetry: Optional[Dict[str, Any]] = None
         self.last_device_error = ""
 
@@ -62,6 +79,7 @@ class DeviceManager:
         self._pending: Dict[int, asyncio.Future] = {}
         self._next_internal_id = 1
         self._real_connected = False
+        self._switch_lock = asyncio.Lock()
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self) -> None:
@@ -101,7 +119,70 @@ class DeviceManager:
             "description": desc,
             "error": self.last_device_error,
             "telemetry_available": self.latest_telemetry is not None,
+            "serial_port": self.settings.serial_port,
+            "baud": self.settings.baud,
+            "tcp_host": self.settings.tcp_host,
+            "tcp_port": self.settings.tcp_port,
         }
+
+    async def switch_connection(
+        self,
+        *,
+        mode: str,
+        serial_port: Optional[str] = None,
+        baud: Optional[int] = None,
+        tcp_host: Optional[str] = None,
+        tcp_port: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Stop the active link and switch between simulate, USB serial, or Wi-Fi TCP."""
+        norm_mode = str(mode or "").strip().lower()
+        if norm_mode == "wifi":
+            norm_mode = "tcp"
+        if norm_mode not in ("simulate", "serial", "tcp"):
+            raise ValueError("mode must be 'simulate', 'serial', or 'tcp'")
+
+        new_serial = self.settings.serial_port if serial_port is None else str(serial_port).strip()
+        if norm_mode == "serial" and not new_serial:
+            raise ValueError("serial_port is required for serial mode")
+
+        new_baud = self.settings.baud if baud is None else int(baud)
+        if not (300 <= new_baud <= 4_000_000):
+            raise ValueError("baud must be between 300 and 4000000")
+
+        new_host = self.settings.tcp_host if tcp_host is None else str(tcp_host).strip()
+        if norm_mode == "tcp" and (not new_host or any(ch.isspace() for ch in new_host)):
+            raise ValueError("tcp_host must be a valid IP address or hostname")
+
+        new_port = self.settings.tcp_port if tcp_port is None else int(tcp_port)
+        if not (1 <= new_port <= 65535):
+            raise ValueError("tcp_port must be between 1 and 65535")
+
+        async with self._switch_lock:
+            await self.stop()
+            self._clear_tx_queue()
+            self.latest_telemetry = None
+            self.last_device_error = ""
+            self._real_connected = False
+            self.settings = DeviceSettings(
+                mode=norm_mode,
+                serial_port=new_serial,
+                baud=new_baud,
+                tcp_host=new_host,
+                tcp_port=new_port,
+                reconnect_delay_s=self.settings.reconnect_delay_s,
+                telemetry_period_ms=self.settings.telemetry_period_ms,
+            )
+            self.simulated = norm_mode == "simulate"
+            self.sim = (
+                SimulatedHand(self.robot_config_path, twin_dir=self.twin_dir)
+                if self.simulated
+                else None
+            )
+            await self.start()
+            if not self.simulated:
+                await asyncio.sleep(0.05)
+                self._publish_status()
+            return self.status()
 
     # -- outbound helpers --------------------------------------------------
     def _put_outbound(self, envelope: Dict[str, Any]) -> None:

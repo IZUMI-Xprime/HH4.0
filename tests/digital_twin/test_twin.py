@@ -318,3 +318,77 @@ def test_urdf_importer_parses_chains_meshes_and_rejects_bad_inputs(tmp_path):
         parse_urdf_summary('<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="x"><link name="a"/></robot>')
     with pytest.raises(UrdfImportError):
         import_urdf_bundle(sample_urdf, meshes=[("../../evil.stl", b"data")], twin_dir=tmp_path)
+
+
+def test_imported_hand_urdf_bundle_and_coupled_mapping():
+    from digital_twin.urdf_importer import parse_urdf_summary
+
+    hand_dir = TWIN_DIR / "robot_description" / "hand_urdf"
+    source_urdf = hand_dir / "hand_urdf.urdf"
+    source_map = hand_dir / "joint_mapping.yaml"
+    active_urdf = TWIN_DIR / "robot_description" / "imported" / "active.urdf"
+    active_map = TWIN_DIR / "imported_joint_mapping.yaml"
+    meshes_dir = TWIN_DIR / "robot_description" / "imported" / "meshes"
+
+    assert source_urdf.is_file()
+    assert source_map.is_file()
+    assert active_urdf.is_file()
+    assert active_map.is_file()
+
+    avail_meshes = [p.name for p in meshes_dir.iterdir() if p.is_file()]
+    summary = parse_urdf_summary(
+        active_urdf.read_text(encoding="utf-8"),
+        available_meshes=avail_meshes,
+        url_prefix="/twin/description/imported/meshes",
+    )
+    assert summary["robot_name"] == "hand_urdf"
+    assert summary["base_frame"] == "base_link"
+    assert summary["link_count"] == 21
+    assert summary["movable_joint_count"] == 15
+    assert summary["fixed_joint_count"] == 5
+    assert len(summary["resolved_meshes"]) == 21
+    assert summary["missing_meshes"] == []
+
+    mapper = JointMapper(active_map)
+    assert mapper.placeholder is False
+    assert mapper.base_frame == "base_link"
+    assert len(mapper.joints) == 15
+    by_j = {j.joint_name: j for j in mapper.joints}
+    assert by_j["link22"].finger_id == 1 and by_j["link32"].finger_id == 1 and by_j["end_link5"].finger_id == 1
+    assert by_j["link21"].finger_id == 2 and by_j["link31"].finger_id == 2 and by_j["end_link4"].finger_id == 2
+    assert by_j["link23"].finger_id == 3 and by_j["link35"].finger_id == 3 and by_j["end_link1"].finger_id == 3
+    assert by_j["link24"].finger_id == 4 and by_j["link34"].finger_id == 4 and by_j["end_link2"].finger_id == 4
+    assert by_j["link25"].finger_id == 5 and by_j["link33"].finger_id == 5 and by_j["end_link3"].finger_id == 5
+
+    # Open angles map to straight pose (0.0 rad) on all 15 joints.
+    open_pos = mapper.map_telemetry_dict(telemetry_with([150, 160, 160, 155, 150]))
+    for jname, angle in open_pos.items():
+        assert angle == pytest.approx(0.0, abs=1e-5), jname
+
+    # Closed angles hit each joint's exact URDF bend limit (link32/33/34/35 bend positive, others negative).
+    closed_pos = mapper.map_telemetry_dict(telemetry_with([35, 25, 20, 30, 35]))
+    expected_closed = {
+        "link21": -0.872665, "link31": -0.785398, "end_link4": -1.570796,
+        "link22": -0.872665, "link32": 0.785398, "end_link5": -1.570796,
+        "link23": -0.872665, "link35": 0.785398, "end_link1": -1.570796,
+        "link24": -0.872665, "link34": 0.785398, "end_link2": -1.570796,
+        "link25": -0.872665, "link33": 0.785398, "end_link3": -1.570796,
+    }
+    for jname, exp in expected_closed.items():
+        assert closed_pos[jname] == pytest.approx(exp, abs=1e-4), jname
+
+    # Verify 3D collision model loads active hand_urdf and prevents finger overlap on CLOSE.
+    from digital_twin.collision import load_active_collision_model
+
+    model = load_active_collision_model(TWIN_DIR)
+    assert model is not None
+    open_clr = model.pairwise_clearances([150, 160, 160, 155, 150])
+    assert min(open_clr.values()) > 0.04
+    closed_clr = model.pairwise_clearances([35, 25, 20, 30, 35])
+    assert min(closed_clr.values()) < 0.0  # unconstrained full close would overlap
+    pos = [150.0, 160.0, 160.0, 155.0, 150.0]
+    tgt = [35.0, 25.0, 20.0, 30.0, 35.0]
+    for step in range(180):
+        cand = [pos[i] + max(-1.2, min(1.2, tgt[i] - pos[i])) for i in range(5)]
+        pos, _, _, mins_mm = model.resolve_step(pos, cand, [True] * 5, step_offset=step)
+    assert min(mins_mm) >= 1.49

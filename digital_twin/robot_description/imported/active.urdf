@@ -1,0 +1,556 @@
+<?xml version="1.0"?>
+<robot name="hand_urdf">
+  <material name="silver">
+    <color rgba="0.700 0.700 0.700 1.000" />
+  </material>
+  <link name="base_link">
+    <inertial>
+      <origin xyz="-0.0012140675 0.0093699213 -0.0627326907" rpy="0 0 0" />
+      <mass value="1.0333040618126283" />
+      <inertia ixx="0.001141" iyy="0.001152" izz="0.001817" ixy="-4e-06" iyz="-1e-06" ixz="5e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.4011036377 0.0094898415 -0.0761942978" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/base_link.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.4011036377 0.0094898415 -0.0761942978" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/base_link.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_base_7">
+    <inertial>
+      <origin xyz="-0.02209931803217008 0.012727334132312583 0.01304535376780016" rpy="0 0 0" />
+      <mass value="0.14674010551899397" />
+      <inertia ixx="3.2e-05" iyy="3e-05" izz="2.3e-05" ixy="1e-06" iyz="3e-06" ixz="2e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.368134 0.024423 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_7.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.368134 0.024423 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_7.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_base_6">
+    <inertial>
+      <origin xyz="-0.01879733144632345 -0.017272509902000382 0.012994903484664644" rpy="0 0 0" />
+      <mass value="0.14674010551899397" />
+      <inertia ixx="3e-05" iyy="3.2e-05" izz="2.3e-05" ixy="0.0" iyz="2e-06" ixz="-2e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.413381 0.037854 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_6.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.413381 0.037854 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_6.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_base_3">
+    <inertial>
+      <origin xyz="0.00507705444547335 0.02501565054134266 0.013000055135401145" rpy="0 0 0" />
+      <mass value="0.14674010551899397" />
+      <inertia ixx="3e-05" iyy="3.2e-05" izz="2.3e-05" ixy="-1e-06" iyz="-1e-06" ixz="3e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.366925 -0.022759 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.366925 -0.022759 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_base_5">
+    <inertial>
+      <origin xyz="0.010466246189422712 -0.023264973530230736 0.013029635117150065" rpy="0 0 0" />
+      <mass value="0.14674010551899397" />
+      <inertia ixx="3.2e-05" iyy="3e-05" izz="2.3e-05" ixy="-1e-06" iyz="-1e-06" ixz="-3e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.440136 -0.001029 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.440136 -0.001029 -0.041042" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_base_4">
+    <inertial>
+      <origin xyz="-0.01160559052800647 -0.0018147443567988822 0.019843741035621185" rpy="0 0 0" />
+      <mass value="0.14674010551899397" />
+      <inertia ixx="3.1e-05" iyy="3.1e-05" izz="2.3e-05" ixy="1e-06" iyz="-3e-06" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.448417 -0.043086 -0.03422" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.448417 -0.043086 -0.03422" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_base_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link2_1">
+    <inertial>
+      <origin xyz="-0.007601952993145977 0.0005130025278929952 0.008103348551095707" rpy="0 0 0" />
+      <mass value="0.01895727056868638" />
+      <inertia ixx="2e-06" iyy="3e-06" izz="1e-06" ixy="-0.0" iyz="0.0" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.345685 0.024167 -0.083145" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.345685 0.024167 -0.083145" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link2_2">
+    <inertial>
+      <origin xyz="-0.0027879670147783475 -0.0077778595452679955 0.007446171915709399" rpy="0 0 0" />
+      <mass value="0.01895727056868638" />
+      <inertia ixx="3e-06" iyy="2e-06" izz="1e-06" ixy="0.0" iyz="0.0" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.4063 0.059196 -0.083126" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.4063 0.059196 -0.083126" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link2_3">
+    <inertial>
+      <origin xyz="-0.0023105004381821503 0.007932020808112505 0.0074468778248601986" rpy="0 0 0" />
+      <mass value="0.01895727056868638" />
+      <inertia ixx="3e-06" iyy="2e-06" izz="1e-06" ixy="0.0" iyz="-0.0" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.360122 -0.044188 -0.083128" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.360122 -0.044188 -0.083128" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link2_4">
+    <inertial>
+      <origin xyz="0.006425672745187794 0.004110248742861679 0.008095041551750504" rpy="0 0 0" />
+      <mass value="0.01895727056868638" />
+      <inertia ixx="3e-06" iyy="2e-06" izz="1e-06" ixy="-0.0" iyz="-0.0" ixz="-0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.429721 -0.051438 -0.083156" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.429721 -0.051438 -0.083156" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link2_5">
+    <inertial>
+      <origin xyz="0.005862110070440851 -0.004870993308322599 0.008101041659513156" rpy="0 0 0" />
+      <mass value="0.01895727056868638" />
+      <inertia ixx="2e-06" iyy="3e-06" izz="1e-06" ixy="0.0" iyz="0.0" ixz="-0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.458177 0.012352 -0.083139" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.458177 0.012352 -0.083139" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link2_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link3_1">
+    <inertial>
+      <origin xyz="-0.005391917153721615 0.0035614962844431677 0.014315473927087277" rpy="0 0 0" />
+      <mass value="0.030812764105569043" />
+      <inertia ixx="5e-06" iyy="5e-06" izz="1e-06" ixy="-0.0" iyz="0.0" ixz="1e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.334041 0.027888 -0.106757" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.334041 0.027888 -0.106757" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link3_2">
+    <inertial>
+      <origin xyz="-0.005051638712056661 -0.0053093563191421445 0.01389169331071137" rpy="0 0 0" />
+      <mass value="0.030812764105569043" />
+      <inertia ixx="5e-06" iyy="4e-06" izz="2e-06" ixy="-0.0" iyz="2e-06" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.4063 0.073431 -0.105583" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.4063 0.073431 -0.105583" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link3_3">
+    <inertial>
+      <origin xyz="0.0022844872843286734 -0.006054731025320715 0.014311277234046432" rpy="0 0 0" />
+      <mass value="0.030812764105569043" />
+      <inertia ixx="5e-06" iyy="5e-06" izz="1e-06" ixy="0.0" iyz="0.0" ixz="-1e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.46979 0.016168 -0.106751" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.46979 0.016168 -0.106751" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link3_4">
+    <inertial>
+      <origin xyz="0.006486595156538433 0.00033443457753690176 0.014300477373229953" rpy="0 0 0" />
+      <mass value="0.030812764105569043" />
+      <inertia ixx="5e-06" iyy="5e-06" izz="1e-06" ixy="-0.0" iyz="-1e-06" ixz="-1e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.436901 -0.061331 -0.106768" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.436901 -0.061331 -0.106768" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="finger_link3_5">
+    <inertial>
+      <origin xyz="0.0016927966874418776 0.006264740532035726 0.014302869543415461" rpy="0 0 0" />
+      <mass value="0.030812764105569043" />
+      <inertia ixx="5e-06" iyy="5e-06" izz="1e-06" ixy="0.0" iyz="-1e-06" ixz="1e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.351761 -0.055709 -0.105585" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.351761 -0.055709 -0.105585" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/finger_link3_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link_2">
+    <inertial>
+      <origin xyz="-0.0018617157558847852 0.004946712531168296 0.01004500057037297" rpy="0 0 0" />
+      <mass value="0.015932367103543992" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="2e-06" ixy="0.0" iyz="-0.0" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.345002 -0.065017 -0.137588" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.345002 -0.065017 -0.137588" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_2.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link_1">
+    <inertial>
+      <origin xyz="0.004126652138700726 0.003304277599345165 0.010043609757823174" rpy="0 0 0" />
+      <mass value="0.015932367103543992" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="2e-06" ixy="-0.0" iyz="-0.0" ixz="-0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.44366 -0.070639 -0.138772" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.44366 -0.070639 -0.138772" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link_3">
+    <inertial>
+      <origin xyz="0.0035528234913728696 -0.00263555391858385 0.010452786296913624" rpy="0 0 0" />
+      <mass value="0.015932367103543992" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="2e-06" ixy="0.0" iyz="-0.0" ixz="-0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.480724 0.019741 -0.138755" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.480724 0.019741 -0.138755" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_3.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link_4">
+    <inertial>
+      <origin xyz="-0.0038368263314729756 -0.0047980509317919855 0.010035332966615657" rpy="0 0 0" />
+      <mass value="0.015932367103543992" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="2e-06" ixy="-0.0" iyz="0.0" ixz="0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.321607 0.026682 -0.138774" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.321607 0.026682 -0.138774" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_4.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link_5">
+    <inertial>
+      <origin xyz="0.003400994159078241 -0.006764055277353076 0.009006544114955245" rpy="0 0 0" />
+      <mass value="0.015932367103543992" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="2e-06" ixy="0.0" iyz="0.0" ixz="-0.0" />
+    </inertial>
+    <visual>
+      <origin xyz="-0.40134 0.08768 -0.136462" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.40134 0.08768 -0.136462" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/end_link_5.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="base1" type="fixed">
+    <origin xyz="-0.0329696377 -0.0149331585 -0.0351522978" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="finger_base_7" />
+  </joint>
+  <joint name="base2" type="fixed">
+    <origin xyz="0.0122773623 -0.0283641585 -0.0351522978" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="finger_base_6" />
+  </joint>
+  <joint name="base3" type="fixed">
+    <origin xyz="-0.0341786377 0.0322488415 -0.0351522978" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="finger_base_3" />
+  </joint>
+  <joint name="base4" type="fixed">
+    <origin xyz="0.0390323623 0.0105188415 -0.0351522978" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="finger_base_5" />
+  </joint>
+  <joint name="base5" type="fixed">
+    <origin xyz="0.0473133623 0.0525758415 -0.0419742978" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="finger_base_4" />
+  </joint>
+  <joint name="link21" type="revolute">
+    <origin xyz="-0.022449 0.000256 0.042103" rpy="0 0 0" />
+    <parent link="finger_base_7" />
+    <child link="finger_link2_1" />
+    <axis xyz="0.299511 -0.954089 -0.002673" />
+    <limit upper="0.087266" lower="-0.872665" effort="100" velocity="100" />
+  </joint>
+  <joint name="link22" type="revolute">
+    <origin xyz="-0.007081 -0.021342 0.042084" rpy="0 0 0" />
+    <parent link="finger_base_6" />
+    <child link="finger_link2_2" />
+    <axis xyz="1.0 3e-06 1e-06" />
+    <limit upper="0.087266" lower="-0.872665" effort="100" velocity="100" />
+  </joint>
+  <joint name="link23" type="revolute">
+    <origin xyz="-0.006803 0.021429 0.042086" rpy="0 0 0" />
+    <parent link="finger_base_3" />
+    <child link="finger_link2_3" />
+    <axis xyz="-0.809616 -0.58696 -0.000273" />
+    <limit upper="0.087266" lower="-0.872665" effort="100" velocity="100" />
+  </joint>
+  <joint name="link24" type="revolute">
+    <origin xyz="-0.018696 0.008352 0.048936" rpy="0 0 0" />
+    <parent link="finger_base_4" />
+    <child link="finger_link2_4" />
+    <axis xyz="-0.809619 0.586956 0.000275" />
+    <limit upper="0.087266" lower="-0.872665" effort="100" velocity="100" />
+  </joint>
+  <joint name="link25" type="revolute">
+    <origin xyz="0.018041 -0.013381 0.042097" rpy="0 0 0" />
+    <parent link="finger_base_5" />
+    <child link="finger_link2_5" />
+    <axis xyz="0.315548 0.948908 -0.001842" />
+    <limit upper="0.087266" lower="-0.872665" effort="100" velocity="100" />
+  </joint>
+  <joint name="link31" type="revolute">
+    <origin xyz="-0.011644 -0.003721 0.023612" rpy="0 0 0" />
+    <parent link="finger_link2_1" />
+    <child link="finger_link3_1" />
+    <axis xyz="0.299511 -0.954089 -0.002673" />
+    <limit upper="0.087266" lower="-0.785398" effort="100" velocity="100" />
+  </joint>
+  <joint name="link32" type="revolute">
+    <origin xyz="0.0 -0.014235 0.022457" rpy="0 0 0" />
+    <parent link="finger_link2_2" />
+    <child link="finger_link3_2" />
+    <axis xyz="-1.0 -3e-06 -1e-06" />
+    <limit upper="0.785398" lower="-0.087266" effort="100" velocity="100" />
+  </joint>
+  <joint name="link33" type="revolute">
+    <origin xyz="0.011613 -0.003816 0.023612" rpy="0 0 0" />
+    <parent link="finger_link2_5" />
+    <child link="finger_link3_3" />
+    <axis xyz="-0.315548 -0.948908 0.001842" />
+    <limit upper="0.785398" lower="-0.087266" effort="100" velocity="100" />
+  </joint>
+  <joint name="link34" type="revolute">
+    <origin xyz="0.00718 0.009893 0.023612" rpy="0 0 0" />
+    <parent link="finger_link2_4" />
+    <child link="finger_link3_4" />
+    <axis xyz="0.809619 -0.586956 -0.000275" />
+    <limit upper="0.785398" lower="-0.087266" effort="100" velocity="100" />
+  </joint>
+  <joint name="link35" type="revolute">
+    <origin xyz="-0.008361 0.011521 0.022457" rpy="0 0 0" />
+    <parent link="finger_link2_3" />
+    <child link="finger_link3_5" />
+    <axis xyz="0.809616 0.58696 0.000273" />
+    <limit upper="0.785398" lower="-0.087266" effort="100" velocity="100" />
+  </joint>
+  <joint name="end_link1" type="revolute">
+    <origin xyz="-0.006759 0.009308 0.032003" rpy="0 0 0" />
+    <parent link="finger_link3_5" />
+    <child link="end_link_2" />
+    <axis xyz="-0.809616 -0.58696 -0.000273" />
+    <limit upper="0.087266" lower="-1.570796" effort="100" velocity="100" />
+  </joint>
+  <joint name="end_link2" type="revolute">
+    <origin xyz="0.006759 0.009308 0.032004" rpy="0 0 0" />
+    <parent link="finger_link3_4" />
+    <child link="end_link_1" />
+    <axis xyz="-0.809619 0.586956 0.000275" />
+    <limit upper="0.087266" lower="-1.570796" effort="100" velocity="100" />
+  </joint>
+  <joint name="end_link3" type="revolute">
+    <origin xyz="0.010934 -0.003573 0.032004" rpy="0 0 0" />
+    <parent link="finger_link3_3" />
+    <child link="end_link_3" />
+    <axis xyz="0.315548 0.948908 -0.001842" />
+    <limit upper="0.087266" lower="-1.570796" effort="100" velocity="100" />
+  </joint>
+  <joint name="end_link4" type="revolute">
+    <origin xyz="-0.012434 0.001206 0.032017" rpy="0 0 0" />
+    <parent link="finger_link3_1" />
+    <child link="end_link_4" />
+    <axis xyz="0.299511 -0.954089 -0.002673" />
+    <limit upper="0.087266" lower="-1.570796" effort="100" velocity="100" />
+  </joint>
+  <joint name="end_link5" type="revolute">
+    <origin xyz="-0.00496 -0.014249 0.030879" rpy="0 0 0" />
+    <parent link="finger_link3_2" />
+    <child link="end_link_5" />
+    <axis xyz="1.0 3e-06 1e-06" />
+    <limit upper="0.087266" lower="-1.570796" effort="100" velocity="100" />
+  </joint>
+</robot>

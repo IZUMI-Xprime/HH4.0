@@ -18,6 +18,7 @@ import base64
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager, suppress
@@ -38,7 +39,7 @@ for _p in (BACKEND_DIR, REPO_ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from device import DeviceManager, DeviceSettings, error_response  # noqa: E402
+from device import DeviceManager, DeviceSettings, error_response, list_serial_ports  # noqa: E402
 from digital_twin.urdf_importer import (  # noqa: E402
     UrdfImportError,
     active_mapping_path,
@@ -77,6 +78,9 @@ class BackendSettings:
     frontend_dir: Path = field(default_factory=lambda: REPO_ROOT / "dashboard" / "frontend")
     twin_dir: Path = field(default_factory=lambda: REPO_ROOT / "digital_twin")
     log_enabled: bool = True
+    auto_vision: bool = False
+    vision_source: str = "pc"
+    vision_display: bool = False
 
 
 def load_yaml(path: Path) -> Dict[str, Any]:
@@ -102,7 +106,7 @@ def make_app(settings: BackendSettings) -> FastAPI:
             tcp_host=settings.tcp_host,
             tcp_port=settings.tcp_port,
         )
-        device = DeviceManager(device_settings, loop, outbound, settings.robot_config_path)
+        device = DeviceManager(device_settings, loop, outbound, settings.robot_config_path, twin_dir=settings.twin_dir)
 
         log_path: Optional[Path] = None
         if settings.log_enabled:
@@ -121,8 +125,26 @@ def make_app(settings: BackendSettings) -> FastAPI:
         app.state.twin_clients = twin_clients
         app.state.vision_clients = vision_clients
         app.state.vision_frame = None
+        app.state.vision_proc = None
         app.state.log_path = str(log_path) if log_path else None
         app.state.settings = settings
+
+        def stop_managed_vision() -> None:
+            proc = app.state.vision_proc
+            app.state.vision_proc = None
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        app.state.stop_managed_vision = stop_managed_vision
 
         async def broadcaster() -> None:
             while True:
@@ -151,9 +173,31 @@ def make_app(settings: BackendSettings) -> FastAPI:
 
         broadcaster_task = asyncio.create_task(broadcaster())
         await device.start()
+        vision_script = REPO_ROOT / "vision" / "main.py"
+        if settings.auto_vision and vision_script.is_file():
+            cmd_args = [
+                sys.executable,
+                "-u",
+                str(vision_script),
+                "--source",
+                str(settings.vision_source or "pc"),
+                "--transport",
+                "backend",
+                "--backend-url",
+                f"ws://127.0.0.1:{int(settings.port)}/ws/vision",
+                "--start-tracking",
+                "--managed",
+            ]
+            if not settings.vision_display:
+                cmd_args.append("--no-display")
+            try:
+                app.state.vision_proc = subprocess.Popen(cmd_args, cwd=str(REPO_ROOT))
+            except Exception as exc:
+                print(f"[backend] warning: could not auto-start vision tracker: {exc}")
         try:
             yield
         finally:
+            stop_managed_vision()
             await device.stop()
             broadcaster_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
@@ -206,6 +250,43 @@ def make_app(settings: BackendSettings) -> FastAPI:
             "gestures": gesture_config,
             "firmware_version": "1.0.0",
             "simulated": device.simulated,
+        }
+
+    @app.get("/api/device")
+    async def api_device() -> Dict[str, Any]:
+        return {
+            "device": app.state.device.status(),
+            "serial_ports": list_serial_ports(),
+        }
+
+    @app.post("/api/device/connect")
+    async def api_device_connect(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body must be a JSON object")
+        mode = payload.get("mode")
+        if not isinstance(mode, str):
+            raise HTTPException(status_code=400, detail="mode must be 'simulate', 'serial', or 'tcp'")
+        try:
+            baud = int(payload["baud"]) if payload.get("baud") is not None else None
+            tcp_port = int(payload["tcp_port"]) if payload.get("tcp_port") is not None else None
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"invalid numeric parameter: {exc}") from exc
+        app.state.vision_frame = None
+        try:
+            status = await app.state.device.switch_connection(
+                mode=mode,
+                serial_port=payload.get("serial_port"),
+                baud=baud,
+                tcp_host=payload.get("tcp_host"),
+                tcp_port=tcp_port,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        app.state.logger.log({"kind": "device_switch", "via": "rest", "device": status})
+        return {
+            "ok": True,
+            "device": status,
+            "serial_ports": list_serial_ports(),
         }
 
     @app.get("/api/telemetry")
@@ -287,6 +368,8 @@ def make_app(settings: BackendSettings) -> FastAPI:
                 mapping_yaml_text=mapping_yaml,
                 twin_dir=Path(settings.twin_dir),
             )
+            if app.state.device.sim is not None:
+                app.state.device.sim.reload_collision_model(Path(settings.twin_dir))
             app.state.logger.log({"kind": "twin_urdf_imported", "robot": res["summary"]["robot_name"],
                                   "joints": res["summary"]["movable_joint_count"]})
             return res
@@ -296,6 +379,8 @@ def make_app(settings: BackendSettings) -> FastAPI:
     @app.post("/api/twin/reset")
     async def api_twin_reset() -> Dict[str, Any]:
         res = reset_imported_urdf(Path(settings.twin_dir))
+        if app.state.device.sim is not None:
+            app.state.device.sim.reload_collision_model(Path(settings.twin_dir))
         app.state.logger.log({"kind": "twin_urdf_reset"})
         return res
 
@@ -518,12 +603,17 @@ def make_app(settings: BackendSettings) -> FastAPI:
                     continue
                 kind = frame.get("type")
                 if kind == "vision_hello":
-                    logger.log({"kind": "vision_hello", "via": "ws", "simulated": bool(frame.get("simulated"))})
+                    if not frame.get("managed"):
+                        app.state.stop_managed_vision()
+                    logger.log({"kind": "vision_hello", "via": "ws", "simulated": bool(frame.get("simulated")),
+                                "managed": bool(frame.get("managed"))})
                     continue
                 if kind == "vision_frame":
                     if current_controller_mode() != "CAMERA":
                         app.state.vision_frame = None
                         continue
+                    if device.simulated and device.sim is not None:
+                        device.sim._camera_ok("camera", int(time.monotonic() * 1000))
                     b64 = frame.get("jpeg")
                     if isinstance(b64, str) and b64:
                         try:
@@ -643,6 +733,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--frontend", default=str(REPO_ROOT / "dashboard" / "frontend"))
     parser.add_argument("--twin-dir", default=str(REPO_ROOT / "digital_twin"))
     parser.add_argument("--no-log", action="store_true", help="disable JSONL session logging")
+    parser.add_argument("--no-vision", action="store_true", help="disable auto-launching vision/main.py for laptop camera")
+    parser.add_argument("--vision-source", default="pc", help="vision camera source (default: pc)")
+    parser.add_argument("--vision-display", action="store_true", help="also open OpenCV desktop window for vision")
     return parser.parse_args(argv)
 
 
@@ -660,6 +753,9 @@ def settings_from_args(args: argparse.Namespace) -> BackendSettings:
         frontend_dir=Path(args.frontend),
         twin_dir=Path(args.twin_dir),
         log_enabled=not args.no_log,
+        auto_vision=not args.no_vision,
+        vision_source=args.vision_source,
+        vision_display=bool(args.vision_display),
     )
 
 

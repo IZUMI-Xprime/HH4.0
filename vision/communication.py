@@ -136,6 +136,7 @@ class VisionLink:
                 conn = self._open()
                 self._connected.set()
                 self._on_connected(conn)
+                last_hb_time = time.monotonic()
                 while not self._stop.is_set():
                     # Drain queued outgoing commands first.
                     while True:
@@ -150,6 +151,12 @@ class VisionLink:
                         self._pending_preview = None
                     if preview is not None:
                         self._write(conn, json.dumps(preview, separators=(",", ":")) + "\n")
+                    if time.monotonic() - last_hb_time >= self.heartbeat_s:
+                        # Always send periodic PING keepalives (even during camera open or disabled fingers).
+                        hb = {"command": "PING", "id": self._next_id}
+                        self._next_id = (self._next_id % 2147483000) + 1
+                        self._write(conn, json.dumps(hb, separators=(",", ":")) + "\n")
+                        last_hb_time = time.monotonic()
                     line = self._readline(conn, timeout=0.02)
                     if line:
                         self._handle_line(line)
@@ -271,10 +278,11 @@ class TcpLink(VisionLink):
 class BackendLink(VisionLink):
     """WebSocket client for the dashboard backend's /ws/vision endpoint."""
 
-    def __init__(self, url: str, simulated: bool = False, **kwargs) -> None:
+    def __init__(self, url: str, simulated: bool = False, managed: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.url = url
         self.simulated = bool(simulated)
+        self.managed = bool(managed)
 
     def _open(self):
         try:
@@ -286,7 +294,12 @@ class BackendLink(VisionLink):
     def _on_connected(self, conn) -> None:
         # Informational only; the backend ignores unknown fields on requests.
         try:
-            conn.send(json.dumps({"type": "vision_hello", "protocol": 1, "simulated": self.simulated}))
+            conn.send(json.dumps({
+                "type": "vision_hello",
+                "protocol": 1,
+                "simulated": self.simulated,
+                "managed": self.managed,
+            }))
         except Exception:
             pass
 
@@ -317,6 +330,7 @@ def make_link(config: Dict[str, Any], simulated: bool = False) -> VisionLink:
         return BackendLink(
             str(config.get("backend_url", "ws://127.0.0.1:8000/ws/vision")),
             simulated=simulated,
+            managed=bool(config.get("managed", False)),
             **kwargs,
         )
     if mode == "serial":

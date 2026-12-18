@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Robotic hand · Digital twin</title>
-  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
   <canvas id="twin-canvas" aria-label="3D URDF model of the five-finger hand"></canvas>
@@ -18,7 +18,9 @@
       <span class="chip" id="conn-chip" data-state="connecting">Connecting</span>
       <span class="chip chip-muted" id="source-chip">Source —</span>
       <span class="chip chip-muted" id="mode-chip">Mode —</span>
+      <span class="chip chip-muted" id="collision-chip">Clearance —</span>
       <span class="chip chip-danger hidden" id="estop-chip">E-stop</span>
+      <a class="chip chip-link" href="/" title="Open main hand control workbench">Workbench</a>
     </div>
   </header>
 
@@ -62,6 +64,7 @@
     <div class="legend-block">
       <h3>Colors</h3>
       <div class="legend-row"><span class="swatch swatch-normal"></span> Normal command</div>
+      <div class="legend-row"><span class="swatch swatch-avoid"></span> Collision avoided</div>
       <div class="legend-row"><span class="swatch swatch-contact"></span> Contact detected</div>
       <div class="legend-row"><span class="swatch swatch-fault"></span> Fault latched</div>
       <div class="legend-row"><span class="swatch swatch-off"></span> Disabled or unavailable</div>
@@ -73,6 +76,7 @@
       <div class="meta-row"><span>URDF</span><span id="urdf-source">modular_hand.urdf</span></div>
       <div class="meta-row"><span>Links / Joints</span><span id="urdf-counts">—</span></div>
       <div class="meta-row"><span>Meshes</span><span id="urdf-meshes">primitive boxes</span></div>
+      <div class="meta-row"><span>Min clearance</span><span id="min-clearance">—</span></div>
       <div class="meta-row"><span>Telemetry feed</span><span>/ws/twin</span></div>
       <div class="meta-row"><span>Last update</span><span id="last-update">—</span></div>
     </div>
@@ -83,6 +87,6 @@
   <div id="fatal" class="fatal hidden" role="alert"></div>
 
   <script src="three.min.js"></script>
-  <script src="twin.js?v=3"></script>
+  <script src="twin.js?v=5"></script>
 </body>
 </html>

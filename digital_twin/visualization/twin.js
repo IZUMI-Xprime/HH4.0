@@ -211,6 +211,28 @@
     modeChip.className = "chip" + (t && t.mode === "SAFE" ? " chip-sim" : " chip-muted");
     const estop = Boolean(t && t.estop);
     $("estop-chip").classList.toggle("hidden", !estop);
+    const colChip = $("collision-chip");
+    if (colChip) {
+      const enabled = !t || t.collision_avoidance_enabled !== false;
+      const fingers = t && Array.isArray(t.fingers) ? t.fingers : [];
+      const avoiding = fingers.some((f) => f && f.collision_avoided);
+      const minClr = t ? Number(t.min_finger_clearance_mm) : NaN;
+      if (!enabled) {
+        colChip.textContent = "COLLISION GUARD OFF";
+        colChip.className = "chip chip-muted";
+      } else if (avoiding) {
+        colChip.textContent = Number.isFinite(minClr) && minClr < 900
+          ? `AVOIDING (${fmt(minClr, 1, false)} mm)`
+          : "AVOIDING COLLISION";
+        colChip.className = "chip chip-avoid";
+      } else if (Number.isFinite(minClr) && minClr < 900) {
+        colChip.textContent = `CLEARANCE ${fmt(minClr, 1, false)} mm`;
+        colChip.className = "chip chip-hw";
+      } else {
+        colChip.textContent = "CLEARANCE --";
+        colChip.className = "chip chip-muted";
+      }
+    }
     const banner = $("estop-banner");
     banner.classList.toggle("hidden", !estop);
     if (estop) {
@@ -265,7 +287,9 @@
       top.className = "joint-top";
       const name = document.createElement("span");
       name.className = "joint-name";
-      name.textContent = joints.length > 5 ? entry.joint_name : capitalize(entry.finger_name || entry.joint_name);
+      name.textContent = joints.length > 5 && entry.finger_name
+        ? `${capitalize(entry.finger_name)} · ${entry.joint_name}`
+        : capitalize(entry.finger_name || entry.joint_name);
       name.title = `${entry.joint_name} (finger ${entry.finger_id})`;
       const status = document.createElement("span");
       status.className = "joint-status";
@@ -317,10 +341,15 @@
     }
     const estop = Boolean(t && t.estop);
     const sourceField = state.mapping.state_source_field || "commanded_position";
+    const minClrEl = $("min-clearance");
+    if (minClrEl) {
+      const minClr = t ? Number(t.min_finger_clearance_mm) : NaN;
+      minClrEl.textContent = Number.isFinite(minClr) && minClr < 900 ? `${fmt(minClr, 2, false)} mm` : "--";
+    }
 
     for (const r of state.rows.values()) {
       const finger = fingersById.get(Number(r.entry.finger_id));
-      r.row.classList.remove("is-contact", "is-fault", "is-off");
+      r.row.classList.remove("is-avoiding", "is-contact", "is-fault", "is-off");
       if (!finger) {
         r.status.textContent = "NO DATA";
         r.servoStrong.textContent = "--";
@@ -330,6 +359,7 @@
       }
       const available = finger.available !== false;
       const fault = Boolean(finger.fault);
+      const avoiding = Boolean(finger.collision_avoided);
       const contact = Boolean(finger.contact_detected);
       const servoRaw = finger[sourceField] ?? finger.estimated_position ?? finger.commanded_position;
       const servoAngle = Number(servoRaw);
@@ -337,12 +367,19 @@
       const jointAngle = hasAngle ? mapJoint(r.entry, servoAngle) : null;
 
       r.row.classList.toggle("is-off", !available || Boolean(finger.enabled) === false);
-      r.row.classList.toggle("is-contact", contact && !fault);
+      r.row.classList.toggle("is-avoiding", avoiding && !fault);
+      r.row.classList.toggle("is-contact", contact && !fault && !avoiding);
       r.row.classList.toggle("is-fault", fault);
 
       if (fault) r.status.textContent = "FAULT";
       else if (!available) r.status.textContent = "DETACHED";
       else if (finger.enabled === false) r.status.textContent = "DISABLED";
+      else if (avoiding) {
+        const peers = Array.isArray(finger.colliding_with) && finger.colliding_with.length
+          ? " S" + finger.colliding_with.join(",")
+          : "";
+        r.status.textContent = `AVOIDING${peers}`;
+      }
       else if (contact) r.status.textContent = "CONTACT";
       else if (estop) r.status.textContent = "E-STOP";
       else r.status.textContent = "TRACKING";
@@ -381,6 +418,7 @@
         }
       }
       const fault = Boolean(finger && finger.fault);
+      const avoiding = Boolean(finger && finger.collision_avoided && !fault);
       const contact = Boolean(finger && finger.contact_detected && !fault);
       const unavailable = !finger || finger.available === false;
       for (const mInfo of model.materials) {
@@ -388,6 +426,9 @@
         if (fault) {
           mat.emissive.setHex(0xb42318);
           mat.emissiveIntensity = 0.85;
+        } else if (avoiding) {
+          mat.emissive.setHex(0x1d4ed8);
+          mat.emissiveIntensity = 0.55;
         } else if (contact) {
           mat.emissive.setHex(0xb45309);
           mat.emissiveIntensity = 0.70;
@@ -624,6 +665,7 @@
       }
     }
 
+    const usesMeshes = Boolean(robot.querySelector("mesh"));
     const childNames = new Set();
     const jointNodes = [];
     for (const jEl of robot.querySelectorAll(":scope > joint")) {
@@ -654,7 +696,7 @@
       const baseQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], "ZYX"));
       jGroup.quaternion.copy(baseQuat);
 
-      if (jtype === "revolute" || jtype === "continuous") {
+      if (!usesMeshes && (jtype === "revolute" || jtype === "continuous")) {
         const hingeMat = new THREE.MeshStandardMaterial({ color: 0x4c5661, metalness: 0.45, roughness: 0.45 });
         const hinge = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.016, 16), hingeMat);
         hinge.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axisVec);

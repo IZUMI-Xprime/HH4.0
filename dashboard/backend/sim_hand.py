@@ -12,12 +12,23 @@ from __future__ import annotations
 import copy
 import math
 import re
+import sys
 import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
 
 import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+try:
+    from digital_twin.collision import FingerCollisionAvoidance, load_active_collision_model
+except Exception:  # pragma: no cover - optional if digital_twin absent
+    FingerCollisionAvoidance = None  # type: ignore[misc, assignment]
+    load_active_collision_model = None  # type: ignore[assignment]
 
 FIRMWARE_VERSION = "1.0.0-sim"
 FINGER_NAMES = ["Thumb", "Index", "Middle", "Ring", "Little"]
@@ -123,6 +134,10 @@ class SimFinger:
         self._previous_contact = False
         self._previous_warning = False
         self._previous_fault = False
+        self.collision_avoided = False
+        self.colliding_with: List[int] = []
+        self.min_clearance_mm = 999.0
+        self._previous_collision_avoided = False
 
     # -- effective limits -------------------------------------------------
     @property
@@ -147,6 +162,8 @@ class SimFinger:
 
     @property
     def moving(self) -> bool:
+        if self.collision_avoided:
+            return False
         return abs(self.target - self.position) > 1e-4 or abs(self.velocity) > 1e-4
 
     @property
@@ -167,6 +184,8 @@ class SimFinger:
         self.target = self.position
         self.velocity = 0.0
         self.acceleration = 0.0
+        self.collision_avoided = False
+        self.colliding_with = []
 
     def set_target(self, angle: float) -> None:
         self.target = _clamp(float(angle), self.min_angle, self.max_angle)
@@ -338,7 +357,7 @@ class SimFinger:
 class SimulatedHand:
     """Protocol-compatible simulated controller."""
 
-    def __init__(self, robot_config_path: str | Path) -> None:
+    def __init__(self, robot_config_path: str | Path, twin_dir: Optional[str | Path] = None) -> None:
         data = yaml.safe_load(Path(robot_config_path).read_text(encoding="utf-8"))
         self.robot_config = data
         self.fingers: List[SimFinger] = [SimFinger(item) for item in sorted(data["fingers"], key=lambda f: f["id"])]
@@ -360,6 +379,20 @@ class SimulatedHand:
         self.finger_select_mode = "manual"
         self._last_telemetry_ms = 0
         self._last_now_ms = 0
+        self.collision_avoidance_enabled = True
+        self._twin_dir = Path(twin_dir) if twin_dir is not None else (REPO_ROOT / "digital_twin")
+        self._collision_model: Optional[Any] = None
+        self._collision_step = 0
+        self.min_finger_clearance_mm = 999.0
+        self.reload_collision_model()
+
+    def reload_collision_model(self, twin_dir: Optional[str | Path] = None) -> None:
+        if twin_dir is not None:
+            self._twin_dir = Path(twin_dir)
+        if load_active_collision_model is not None and self._twin_dir.is_dir():
+            self._collision_model = load_active_collision_model(self._twin_dir)
+        else:
+            self._collision_model = None
 
     def _available_count(self) -> int:
         return sum(1 for f in self.fingers if f.available)
@@ -593,6 +626,8 @@ class SimulatedHand:
             return self._err(msg, command, "INVALID_ARGUMENT", "unknown source")
 
         if command == "PING":
+            if source == "camera":
+                self._camera_ok(source, now_ms)
             return {"type": "pong", "id": msg.get("id"), "ok": True,
                     "firmware": FIRMWARE_VERSION, "timestamp_ms": int(now_ms), "simulated": True}
         if command == "HELLO":
@@ -645,6 +680,20 @@ class SimulatedHand:
                 return self._err(msg, command, "INVALID_ARGUMENT", "behavior must be hold or stop")
             self.safe_behavior = behavior
             return self._ok(msg, command)
+
+        if command == "SET_COLLISION_AVOIDANCE":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "manual or system source required")
+            enabled = msg.get("enabled")
+            if not isinstance(enabled, bool):
+                return self._err(msg, command, "INVALID_ARGUMENT", "enabled must be a boolean")
+            self.collision_avoidance_enabled = enabled
+            if not enabled:
+                for f in self.fingers:
+                    f.collision_avoided = False
+                    f.colliding_with = []
+                    f._previous_collision_avoided = False
+            return self._ok(msg, command, enabled)
 
         if command == "SET_MODE":
             if source not in ("manual", "system"):
@@ -1107,13 +1156,51 @@ class SimulatedHand:
         if dt_s <= 0:
             return
         dt_s = min(dt_s, 0.1)
+        prev_positions = [f.position for f in self.fingers]
         for f in self.fingers:
             if not f.available:
                 f._last_motion_dir = 0
+                f.collision_avoided = False
+                f.colliding_with = []
                 continue
-            before_pos = f.position
             f.update_motion(dt_s)
-            moved = f.position - before_pos
+
+        if self.collision_avoidance_enabled and self._collision_model is not None:
+            cand_positions = [f.position for f in self.fingers]
+            avail = [f.available for f in self.fingers]
+            resolved, blocked, blockers, mins_mm = self._collision_model.resolve_step(
+                prev_positions, cand_positions, avail, step_offset=self._collision_step
+            )
+            self._collision_step = (self._collision_step + 1) % len(self.fingers)
+            active_mins = [mins_mm[i] for i, f in enumerate(self.fingers) if f.available and mins_mm[i] < 999.0]
+            self.min_finger_clearance_mm = round(min(active_mins), 2) if active_mins else 999.0
+            for i, f in enumerate(self.fingers):
+                if not f.available:
+                    f.min_clearance_mm = 999.0
+                    continue
+                f.position = resolved[i]
+                f.collision_avoided = bool(blocked[i])
+                f.colliding_with = list(blockers[i])
+                f.min_clearance_mm = float(mins_mm[i])
+                if f.collision_avoided and abs(resolved[i] - prev_positions[i]) < 1e-5:
+                    f.velocity = 0.0
+                    f.acceleration = 0.0
+                if f.collision_avoided and not f._previous_collision_avoided:
+                    peers = ", ".join(f"S{fid}" for fid in f.colliding_with) or "neighbor"
+                    self._event("collision_avoidance", f.id, now_ms, f"holding safe clearance from {peers}")
+                f._previous_collision_avoided = f.collision_avoided
+        else:
+            self.min_finger_clearance_mm = 999.0
+            for f in self.fingers:
+                f.collision_avoided = False
+                f.colliding_with = []
+                f.min_clearance_mm = 999.0
+                f._previous_collision_avoided = False
+
+        for i, f in enumerate(self.fingers):
+            if not f.available:
+                continue
+            moved = f.position - prev_positions[i]
             if moved > 1e-4:
                 f._last_motion_dir = 1
             elif moved < -1e-4:
@@ -1200,6 +1287,9 @@ class SimulatedHand:
                 "limit_triggered": f.limit_triggered,
                 "limit_direction": f.limit_hit_dir,
                 "moving": f.moving,
+                "collision_avoided": f.collision_avoided,
+                "colliding_with": list(f.colliding_with),
+                "min_clearance_mm": round(f.min_clearance_mm, 2),
                 "commanded_position": round(f.position, 4),
                 "estimated_position": round(f.position, 4),
                 "target_position": round(f.target, 4),
@@ -1241,6 +1331,8 @@ class SimulatedHand:
             "estop_reason": self.estop_reason,
             "camera_link_lost": self.camera_link_lost,
             "camera_loss_behavior": self.safe_behavior,
+            "collision_avoidance_enabled": self.collision_avoidance_enabled,
+            "min_finger_clearance_mm": round(self.min_finger_clearance_mm, 2),
             "gesture_playing": self._gesture_playing,
             "active_gesture": self._active_gesture or "",
             "finger_select_mode": self.finger_select_mode,

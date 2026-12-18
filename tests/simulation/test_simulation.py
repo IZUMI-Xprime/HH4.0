@@ -483,3 +483,60 @@ def test_limit_switches_and_finger_selection_direct():
     sel = sim.handle_command({"command": "SET_FINGER_SELECTION", "fingers": [False, True, False, False, False]}, 280)
     assert sel["ok"] and sel["value"] == 1
     assert [f.available for f in sim.fingers] == [False, True, False, False, False]
+
+
+def test_finger_collision_avoidance_and_camera_ping_keepalive():
+    sim = make_hand()
+    setup_manual(sim, grip="firm")
+    assert sim.collision_avoidance_enabled is True
+    assert sim._collision_model is not None
+
+    # Close all 5 fingers simultaneously: solver must preserve >= 1.45 mm clearance
+    # across all finger pairs and flag avoided fingers instead of overlapping.
+    assert sim.handle_command({"command": "CLOSE", "finger": 0}, 0)["ok"]
+    now = 0
+    for _ in range(300):
+        now += 10
+        sim.tick(0.01, now)
+    t = sim.telemetry(now)
+    assert t["min_finger_clearance_mm"] >= 1.45
+    assert any(f["collision_avoided"] for f in t["fingers"])
+
+    # When blocking fingers open, previously held fingers resume moving toward their targets.
+    blocked_idx = next(i for i, f in enumerate(sim.fingers) if f.collision_avoided)
+    before_pos = sim.fingers[blocked_idx].position
+    peer_ids = list(sim.fingers[blocked_idx].colliding_with)
+    assert peer_ids
+    for pid in peer_ids:
+        assert sim.handle_command({"command": "OPEN", "finger": pid}, now)["ok"]
+    for _ in range(300):
+        now += 10
+        sim.tick(0.01, now)
+    assert sim.fingers[blocked_idx].position < before_pos - 1.0
+    assert sim.telemetry(now)["min_finger_clearance_mm"] >= 1.45
+
+    # Opening all other fingers lets the target finger complete its move to closed_angle.
+    for other in sim.fingers:
+        if other.id != blocked_idx + 1:
+            assert sim.handle_command({"command": "OPEN", "finger": other.id}, now)["ok"]
+    for _ in range(300):
+        now += 10
+        sim.tick(0.01, now)
+    assert sim.fingers[blocked_idx].position == pytest.approx(sim.fingers[blocked_idx].closed_angle, abs=0.05)
+
+    # Camera PING keepalive prevents/clears camera_link_lost while missing pings still trip it.
+    assert sim.handle_command({"command": "SET_MODE", "mode": "CAMERA"}, now)["ok"]
+    sim.tick(0.01, now + 500)
+    assert sim.handle_command({"command": "PING", "source": "camera"}, now + 500)["ok"]
+    sim.tick(0.01, now + 1000)
+    assert sim.camera_link_lost is False
+    sim.tick(0.01, now + 1400)
+    assert sim.camera_link_lost is True
+    assert sim.handle_command({"command": "PING", "source": "camera"}, now + 1410)["ok"]
+    assert sim.camera_link_lost is False
+
+    # SET_COLLISION_AVOIDANCE source gating & toggle.
+    assert sim.handle_command({"command": "SET_COLLISION_AVOIDANCE", "enabled": False, "source": "camera"}, now)["code"] == "SOURCE_NOT_ALLOWED"
+    assert sim.handle_command({"command": "SET_COLLISION_AVOIDANCE", "enabled": False}, now)["ok"]
+    assert sim.collision_avoidance_enabled is False
+    assert sim.handle_command({"command": "SET_COLLISION_AVOIDANCE", "enabled": True}, now)["ok"]

@@ -328,6 +328,10 @@ class VisionApp:
 
         transport_cfg = dict(self.config.get("transport", {}))
         transport_cfg["mode"] = self.link_mode
+        if getattr(self.args, "backend_url", None):
+            transport_cfg["backend_url"] = self.args.backend_url
+        if getattr(self.args, "managed", False):
+            transport_cfg["managed"] = True
         try:
             self.link = make_link(transport_cfg, simulated=self.synthetic)
             self.link.start()
@@ -832,6 +836,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="override camera.source: 'pc', index (0..), video path, MJPEG URL, or 'synthetic'")
     parser.add_argument("--transport", default=None, choices=["backend", "serial", "tcp"],
                         help="override transport.mode")
+    parser.add_argument("--backend-url", default=None,
+                        help="override transport.backend_url (e.g. ws://127.0.0.1:8000/ws/vision)")
+    parser.add_argument("--managed", action="store_true",
+                        help="internal flag indicating launch by dashboard backend")
     parser.add_argument("--start-tracking", action="store_true", help="begin with camera control enabled")
     parser.add_argument("--no-display", action="store_true", help="run without an OpenCV preview window")
     parser.add_argument("--always-on", action="store_true", help="keep camera active even when controller is not in CAMERA mode")

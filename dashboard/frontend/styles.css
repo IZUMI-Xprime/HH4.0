@@ -287,6 +287,30 @@ button:focus-visible {
 .strip-divider { width: 1px; height: 20px; background: var(--divider); }
 .strip-links { margin-left: auto; display: flex; gap: 10px; font-size: 11.5px; font-weight: 500; }
 
+.connection-strip {
+  background: var(--surface-alt);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 5px 12px;
+}
+.link-fields { flex-wrap: wrap; gap: 6px; }
+.link-port-input { width: 116px; font-family: var(--mono); }
+.link-ip-input { width: 144px; font-family: var(--mono); }
+.link-tcp-port-input { width: 74px; text-align: right; }
+.link-meta { margin-left: auto; min-width: 0; }
+.link-status-detail {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 380px;
+}
+.link-status-detail.ok { color: var(--green); }
+.link-status-detail.err { color: var(--red); font-weight: 600; }
+
 .mode-selector {
   display: flex;
   border: 1px solid var(--border);
