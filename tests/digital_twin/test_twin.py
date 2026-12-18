@@ -361,12 +361,12 @@ def test_imported_hand_urdf_bundle_and_coupled_mapping():
     assert by_j["link25"].finger_id == 5 and by_j["link33"].finger_id == 5 and by_j["end_link3"].finger_id == 5
 
     # Open angles map to straight pose (0.0 rad) on all 15 joints.
-    open_pos = mapper.map_telemetry_dict(telemetry_with([150, 160, 160, 155, 150]))
+    open_pos = mapper.map_telemetry_dict(telemetry_with([180, 180, 180, 180, 180]))
     for jname, angle in open_pos.items():
         assert angle == pytest.approx(0.0, abs=1e-5), jname
 
     # Closed angles hit each joint's exact URDF bend limit (link32/33/34/35 bend positive, others negative).
-    closed_pos = mapper.map_telemetry_dict(telemetry_with([35, 25, 20, 30, 35]))
+    closed_pos = mapper.map_telemetry_dict(telemetry_with([140, 140, 140, 140, 140]))
     expected_closed = {
         "link21": -0.872665, "link31": -0.785398, "end_link4": -1.570796,
         "link22": -0.872665, "link32": 0.785398, "end_link5": -1.570796,
@@ -382,12 +382,12 @@ def test_imported_hand_urdf_bundle_and_coupled_mapping():
 
     model = load_active_collision_model(TWIN_DIR)
     assert model is not None
-    open_clr = model.pairwise_clearances([150, 160, 160, 155, 150])
+    open_clr = model.pairwise_clearances([180, 180, 180, 180, 180])
     assert min(open_clr.values()) > 0.04
-    closed_clr = model.pairwise_clearances([35, 25, 20, 30, 35])
+    closed_clr = model.pairwise_clearances([140, 140, 140, 140, 140])
     assert min(closed_clr.values()) < 0.0  # unconstrained full close would overlap
-    pos = [150.0, 160.0, 160.0, 155.0, 150.0]
-    tgt = [35.0, 25.0, 20.0, 30.0, 35.0]
+    pos = [180.0, 180.0, 180.0, 180.0, 180.0]
+    tgt = [140.0, 140.0, 140.0, 140.0, 140.0]
     for step in range(180):
         cand = [pos[i] + max(-1.2, min(1.2, tgt[i] - pos[i])) for i in range(5)]
         pos, _, _, mins_mm = model.resolve_step(pos, cand, [True] * 5, step_offset=step)

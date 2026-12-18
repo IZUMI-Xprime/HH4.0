@@ -72,7 +72,7 @@ def test_health_five_fingers_and_independent_channels(backend):
         assert f["commanded_position"] == pytest.approx(f["estimated_position"])
         assert f["current"] >= 0.0
         assert f["max_angle"] > f["min_angle"]
-        assert f["min_angle"] == pytest.approx(0.0)
+        assert f["min_angle"] == pytest.approx(140.0)
         assert f["max_angle"] == pytest.approx(180.0)
         assert f["open_angle"] >= f["min_angle"] and f["open_angle"] <= f["max_angle"]
         assert f["closed_angle"] >= f["min_angle"] and f["closed_angle"] <= f["max_angle"]
@@ -141,7 +141,7 @@ def test_command_validation_and_mode_arbitration(backend):
     assert cmd(client, {"command": "SET_MODE", "mode": "CAMERA"})["ok"]
     r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 120, "source": "manual"})
     assert not r["ok"] and r["code"] == "WRONG_MODE"
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 120, "source": "camera"})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 160, "source": "camera"})
     assert r["ok"]
     # GESTURE mode only accepts gesture source; manual rejected.
     assert cmd(client, {"command": "SET_MODE", "mode": "GESTURE"})["ok"]
@@ -154,7 +154,7 @@ def test_command_validation_and_mode_arbitration(backend):
     r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 120, "source": "system"})
     assert not r["ok"] and r["code"] == "WRONG_MODE"
     assert cmd(client, {"command": "SET_MODE", "mode": "CALIBRATION"})["ok"]
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 120, "source": "manual"})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 160, "source": "manual"})
     assert r["ok"]  # manual/calibration are both allowed in CALIBRATION mode
 
 
@@ -176,7 +176,7 @@ def test_dashboard_and_vision_websocket_channels(backend):
         ws.send_json({"type": "command", "request_id": 102, "message": {"command": "ENABLE", "finger": 0}})
         resp = ws_read_until(ws, "response", match=lambda m: m.get("request_id") == 102)
         assert resp["response"]["ok"] is True
-        ws.send_json({"type": "command", "request_id": 103, "message": {"command": "SET_POSITION", "finger": 1, "position": 110}})
+        ws.send_json({"type": "command", "request_id": 103, "message": {"command": "SET_POSITION", "finger": 1, "position": 160}})
         resp = ws_read_until(ws, "response", match=lambda m: m.get("request_id") == 103)
         assert resp["response"]["ok"] is True
         # Malformed frames get structured responses and do not kill the socket.
@@ -223,10 +223,10 @@ def test_dashboard_and_vision_websocket_channels(backend):
         # Switch to CAMERA and verify camera commands work with forced source.
         assert cmd(client, {"command": "SET_MODE", "mode": "CAMERA"})["ok"]
         assert cmd(client, {"command": "ENABLE", "finger": 0})["ok"]
-        vws.send_json({"command": "SET_POSITIONS", "positions": [120, 120, 120, 120, 120], "source": "manual"})
+        vws.send_json({"command": "SET_POSITIONS", "positions": [165, 165, 165, 165, 165], "source": "manual"})
         msg = vws.receive_json()
         assert msg.get("ok") is True
-        assert wait_telemetry(client, wait_recorded(120.0, tolerance=1.5), timeout=5.0)
+        assert wait_telemetry(client, wait_recorded(165.0, tolerance=1.5), timeout=5.0)
         # Vision e-stop is allowed from any source and latches SAFE.
         vws.send_json({"command": "EMERGENCY_STOP", "reason": "vision test"})
         msg = vws.receive_json()
@@ -294,28 +294,28 @@ def test_individual_and_simultaneous_finger_movement_and_jog(backend):
     sim = app.state.device.sim
 
     # --- 1. independent finger movement ---
-    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100})
-    assert r["ok"] and r["value"] == pytest.approx(100.0)
+    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 162})
+    assert r["ok"] and r["value"] == pytest.approx(162.0)
     t = snapshot(client)
     by_id = fingers_by_id(t)
-    assert by_id[2]["target_position"] == 100.0
+    assert by_id[2]["target_position"] == 162.0
     for fid in (1, 3, 4, 5):
         assert by_id[fid]["target_position"] == by_id[fid]["open_angle"]
         assert by_id[fid]["commanded_position"] == by_id[fid]["open_angle"]
     assert wait_telemetry(
         client,
-        lambda x: fingers_by_id(x)[2]["commanded_position"] == pytest.approx(100.0, abs=0.6)
+        lambda x: fingers_by_id(x)[2]["commanded_position"] == pytest.approx(162.0, abs=0.6)
         and not fingers_by_id(x)[2]["moving"],
         timeout=5.0,
     )
     t = snapshot(client)
     by_id = fingers_by_id(t)
-    assert by_id[2]["commanded_position"] == pytest.approx(100.0, abs=0.6)
+    assert by_id[2]["commanded_position"] == pytest.approx(162.0, abs=0.6)
     for fid in (1, 3, 4, 5):
         assert by_id[fid]["commanded_position"] == by_id[fid]["open_angle"]
 
     # --- 2. five-finger simultaneous movement ---
-    targets = [110.0, 105.0, 100.0, 110.0, 95.0]
+    targets = [166.0, 164.0, 163.0, 166.0, 161.0]
     r = cmd(client, {"command": "SET_POSITIONS", "positions": targets})
     assert r["ok"] and r["value"] == 5
     assert wait_telemetry(
@@ -331,9 +331,9 @@ def test_individual_and_simultaneous_finger_movement_and_jog(backend):
         assert f["min_angle"] <= f["commanded_position"] <= f["max_angle"]
 
     # --- 3. JOG controls with all configured increments ---
-    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})
-    assert wait_finger(client, 2, 100.0, tolerance=0.8, timeout=5.0)
-    expected = 100.0
+    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 155.0})
+    assert wait_finger(client, 2, 155.0, tolerance=0.8, timeout=5.0)
+    expected = 155.0
     for inc in (0.5, 1.0, 2.0, 5.0, 10.0, -0.5, -1.0, -2.0, -5.0, -10.0):
         r = cmd(client, {"command": "JOG", "finger": 2, "delta": inc})
         expected += inc
@@ -363,17 +363,17 @@ def test_individual_and_simultaneous_finger_movement_and_jog(backend):
     # --- Jog motion, stop, open/close, disable/relax ---
     cmd(client, {"command": "SET_PROFILE", "finger": 2, "profile": "linear"})
     cmd(client, {"command": "SET_SPEED", "finger": 2, "speed": 30})
-    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})
-    assert wait_finger(client, 2, 100.0, tolerance=0.8, timeout=5.0)
+    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 160.0})
+    assert wait_finger(client, 2, 160.0, tolerance=0.8, timeout=5.0)
     r = cmd(client, {"command": "JOG", "finger": 2, "delta": 10})
-    assert r["ok"] and r["value"] == pytest.approx(110.0)
+    assert r["ok"] and r["value"] == pytest.approx(170.0)
     # Wait for some motion, then STOP: target snaps to the current trajectory.
-    wait_until(lambda: fingers_by_id(telemetry(client))[2]["commanded_position"] > 101.0, timeout=2.0)
+    wait_until(lambda: fingers_by_id(telemetry(client))[2]["commanded_position"] > 161.0, timeout=2.0)
     assert cmd(client, {"command": "STOP", "finger": 2})["ok"]
     t = snapshot(client)
     f2 = fingers_by_id(t)[2]
     assert f2["target_position"] == pytest.approx(f2["commanded_position"], abs=0.2)
-    assert f2["target_position"] < 110.0
+    assert f2["target_position"] < 170.0
 
     # CLOSE all / OPEN all.
     r = cmd(client, {"command": "CLOSE", "finger": 0})
@@ -392,19 +392,19 @@ def test_individual_and_simultaneous_finger_movement_and_jog(backend):
     )
 
     # Disable one finger: it stops, the others still accept commands.
-    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})
-    wait_until(lambda: fingers_by_id(telemetry(client))[2]["commanded_position"] < 159.0, timeout=2.0)
+    cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 165.0})
+    wait_until(lambda: fingers_by_id(telemetry(client))[2]["commanded_position"] < 179.0, timeout=2.0)
     assert cmd(client, {"command": "DISABLE", "finger": 2})["ok"]
     t = snapshot(client)
     f2 = fingers_by_id(t)[2]
     assert f2["enabled"] is False
     assert f2["target_position"] == pytest.approx(f2["commanded_position"], abs=0.1)
-    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 90.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 150.0})
     assert not r["ok"] and r["code"] == "DISABLED"
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 120.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 165.0})
     assert r["ok"]
     assert cmd(client, {"command": "ENABLE", "finger": 2})["ok"]
-    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 90.0})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 150.0})["ok"]
 
     # Relax all: outputs disabled/relaxed and simulated current falls to zero.
     assert cmd(client, {"command": "RELAX", "finger": 0})["ok"]
@@ -414,7 +414,7 @@ def test_individual_and_simultaneous_finger_movement_and_jog(backend):
         timeout=3.0,
     )
     assert t is not None
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 160.0})
     assert not r["ok"] and r["code"] == "DISABLED"
     assert cmd(client, {"command": "ENABLE", "finger": 0})["ok"]
 
@@ -439,22 +439,22 @@ def test_calibration_force_interface_and_baseline(backend):
     r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_open"})
     assert not r["ok"] and r["code"] == "WRONG_MODE"
     assert cmd(client, {"command": "SET_MODE", "mode": "CALIBRATION"})["ok"]
-    # Move finger 1 to 130 and record open.
+    # Move finger 1 to 170 and record open.
     assert cmd(client, {"command": "SET_SPEED", "finger": 1, "speed": 120})["ok"]
-    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 130.0})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 170.0})["ok"]
     assert wait_telemetry(
         client,
-        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(130.0, abs=0.6),
+        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(170.0, abs=0.6),
         timeout=5.0,
     )
     r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_open"})
-    assert r["ok"] and r["value"] == pytest.approx(130.0, abs=0.6)
+    assert r["ok"] and r["value"] == pytest.approx(170.0, abs=0.6)
     assert not fingers_by_id(snapshot(client))[1]["calibrated"]
-    # Move to 45 and record closed.
-    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 45.0})["ok"]
+    # Move to 145 and record closed.
+    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 145.0})["ok"]
     assert wait_telemetry(
         client,
-        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(45.0, abs=0.6),
+        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(145.0, abs=0.6),
         timeout=5.0,
     )
     r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_closed"})
@@ -467,18 +467,18 @@ def test_calibration_force_interface_and_baseline(backend):
     assert t is not None
     f1 = fingers_by_id(t)[1]
     assert f1["open_calibrated"] and f1["closed_calibrated"]
-    assert f1["open_angle"] == pytest.approx(130.0, abs=0.6)
-    assert f1["closed_angle"] == pytest.approx(45.0, abs=0.6)
+    assert f1["open_angle"] == pytest.approx(170.0, abs=0.6)
+    assert f1["closed_angle"] == pytest.approx(145.0, abs=0.6)
     # Limits: reversed or outside PWM range are refused; valid values accepted.
     r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 170, "max": 10})
     assert not r["ok"] and r["code"] == "LIMIT_VIOLATION"
     r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": -10, "max": 170})
     assert not r["ok"] and r["code"] == "LIMIT_VIOLATION"
-    r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 10, "max": 170})
+    r = cmd(client, {"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 140, "max": 180})
     assert r["ok"]
     fresh = snapshot(client)
     f1 = fingers_by_id(fresh)[1]
-    assert (f1["min_angle"], f1["max_angle"]) == (10.0, 170.0)
+    assert (f1["min_angle"], f1["max_angle"]) == (140.0, 180.0)
     # Other fingers keep their own calibration state untouched.
     assert fingers_by_id(fresh)[2]["calibrated"] is False
     # Current baseline capture requires the finger to be still.
@@ -512,7 +512,7 @@ def test_calibration_force_interface_and_baseline(backend):
     assert not r["ok"] and r["code"] == "INVALID_ARGUMENT"
     # Restore firmware-equivalent limits/open/closed on the simulator so other
     # direct uses of this object are sane (fresh fixture is used per test).
-    sim.fingers[0].open_angle, sim.fingers[0].closed_angle = 150.0, 35.0
+    sim.fingers[0].open_angle, sim.fingers[0].closed_angle = 180.0, 140.0
 
 
 def test_contact_overcurrent_fault_isolation_estop_and_reset(backend):
@@ -556,15 +556,15 @@ def test_contact_overcurrent_fault_isolation_estop_and_reset(backend):
     for fid in (1, 3, 4, 5):
         assert by_id[fid]["fault"] is False
     # The other fingers remain controllable while finger 2 is faulted.
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 150.0})
     assert r["ok"]
     assert wait_telemetry(
         client,
-        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(100.0, abs=1.0),
+        lambda x: fingers_by_id(x)[1]["commanded_position"] == pytest.approx(150.0, abs=1.0),
         timeout=5.0,
     )
     # Faulted finger rejects motion and cannot be reset while overloaded.
-    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 145.0})
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
     r = cmd(client, {"command": "RESET_FAULT", "finger": 2})
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
@@ -575,9 +575,9 @@ def test_contact_overcurrent_fault_isolation_estop_and_reset(backend):
     t = snapshot(client)
     f2 = fingers_by_id(t)[2]
     assert f2["fault"] is False and f2["enabled"] is False  # explicit re-enable required
-    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})["code"] == "DISABLED"
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 145.0})["code"] == "DISABLED"
     assert cmd(client, {"command": "ENABLE", "finger": 2})["ok"]
-    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 145.0})["ok"]
 
     # Health monitor flags the fault as persistent overload (advisory).
     sim.inject_overload(4, 1.2)
@@ -595,7 +595,7 @@ def test_contact_overcurrent_fault_isolation_estop_and_reset(backend):
     t = wait_telemetry(client, lambda x: x["estop"] is True, timeout=2.0)
     assert t["mode"] == "SAFE"
     assert all(not f["enabled"] for f in t["fingers"])
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 150.0})
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
     r = cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
@@ -611,13 +611,13 @@ def test_contact_overcurrent_fault_isolation_estop_and_reset(backend):
     assert r["ok"]
     t = snapshot(client)
     assert t["estop"] is False and t["mode"] == "SAFE"
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 150.0})
     assert not r["ok"] and r["code"] == "WRONG_MODE"
     r = cmd(client, {"command": "ENABLE", "finger": 0})
     assert not r["ok"]  # still SAFE
     assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
     assert cmd(client, {"command": "ENABLE", "finger": 0})["ok"]
-    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 110.0})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 150.0})["ok"]
 
 
 def test_camera_link_loss_hold_and_stop(backend):
@@ -629,7 +629,7 @@ def test_camera_link_loss_hold_and_stop(backend):
     r = cmd(client, {"command": "SET_SAFE_BEHAVIOR", "behavior": "bogus"})
     assert not r["ok"] and r["code"] == "INVALID_ARGUMENT"
     assert cmd(client, {"command": "SET_SAFE_BEHAVIOR", "behavior": "hold"})["ok"]
-    assert cmd(client, {"command": "SET_POSITIONS", "positions": [120, 120, 120, 120, 120], "source": "camera"})["ok"]
+    assert cmd(client, {"command": "SET_POSITIONS", "positions": [165, 165, 165, 165, 165], "source": "camera"})["ok"]
     assert wait_telemetry(client, lambda x: x["camera_link_lost"] is False, timeout=1.0)
 
     # Force the watchdog clock past the 750 ms timeout without waiting.
@@ -639,23 +639,23 @@ def test_camera_link_loss_hold_and_stop(backend):
     assert t["mode"] == "CAMERA"
     # HOLD behavior: targets stay at the last commanded target; no new target.
     for f in t["fingers"]:
-        assert f["target_position"] == pytest.approx(120.0, abs=0.01)
+        assert f["target_position"] == pytest.approx(165.0, abs=0.01)
     # A new camera command restores the link.
-    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0, "source": "camera"})
+    r = cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 160.0, "source": "camera"})
     assert r["ok"]
     t = wait_telemetry(client, lambda x: x["camera_link_lost"] is False, timeout=2.0)
     assert t is not None
 
     # STOP safe behavior: on timeout all targets snap to the present position.
     assert cmd(client, {"command": "SET_SAFE_BEHAVIOR", "behavior": "stop"})["ok"]
-    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 140.0, "source": "camera"})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 145.0, "source": "camera"})["ok"]
     sim.last_camera_command_ms = int(time.monotonic() * 1000) - 2000
     t = wait_telemetry(client, lambda x: x["camera_link_lost"] is True, timeout=2.0)
     assert t is not None
     f1 = fingers_by_id(t)[1]
     assert f1["target_position"] == pytest.approx(f1["commanded_position"], abs=0.05)
-    # Stopped at its present position, not at the requested 140 deg target.
-    assert f1["target_position"] != pytest.approx(140.0, abs=0.5)
+    # Stopped at its present position, not at the requested 145 deg target.
+    assert f1["target_position"] != pytest.approx(145.0, abs=0.5)
     assert f1["min_angle"] <= f1["target_position"] <= f1["max_angle"]
 
 
@@ -664,7 +664,7 @@ def test_gesture_poses_library_and_rest_persistence(backend):
     control_mode(client, "MANUAL", enable=True, grip="firm")
     sim = app.state.device.sim
     # Move to a recognizable custom pose and save it in the controller.
-    pose = [90.0, 100.0, 110.0, 120.0, 100.0]
+    pose = [159.0, 162.0, 166.0, 169.0, 163.0]
     assert cmd(client, {"command": "SET_POSITIONS", "positions": pose})["ok"]
     r = cmd(client, {"command": "SAVE_POSE", "name": "custom_pose"})
     assert r["ok"]
@@ -731,7 +731,7 @@ def test_gesture_poses_library_and_rest_persistence(backend):
     # REST pose store: save, list, load through the dashboard flow (it sends
     # SET_POSITIONS with the saved absolute angles), and delete.
     assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
-    api_angles = [120.0, 90.0, 80.0, 100.0, 110.0]
+    api_angles = [170.0, 159.0, 157.0, 162.0, 166.0]
     response = client.post("/api/poses", json={"name": "api_pose", "angles": api_angles})
     assert response.status_code == 200, response.text
     saved = response.json()["pose"]
@@ -805,12 +805,12 @@ def test_twin_read_only_feed_mapping_and_static_assets(backend, tmp_path):
         # Receive live joint updates after a manual movement.
         assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
         assert cmd(client, {"command": "ENABLE", "finger": 0})["ok"]
-        assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 100.0})["ok"]
+        assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 160.0})["ok"]
 
         def finger2_moved(msg):
             data = msg.get("data") or {}
             fingers = {f["id"]: f for f in data.get("fingers", [])}
-            return abs(fingers.get(2, {}).get("commanded_position", 160.0) - 100.0) < 2.0
+            return abs(fingers.get(2, {}).get("commanded_position", 180.0) - 160.0) < 2.0
 
         update = ws_read_until(ws, "telemetry", limit=200, match=finger2_moved)
         fingers = {f["id"]: f for f in update["data"]["fingers"]}
@@ -818,7 +818,7 @@ def test_twin_read_only_feed_mapping_and_static_assets(backend, tmp_path):
         # Same formula as joint_mapping.yaml/bridge: direction*(servo-zero)+offset.
         mapped = -1.0 * (angle - 90.0) * (3.141592653589793 / 180.0)
         assert -1.6 <= mapped <= 1.6
-        assert mapped != pytest.approx(-70 * 3.141592653589793 / 180.0, abs=1e-3)
+        assert mapped != pytest.approx(-90 * 3.141592653589793 / 180.0, abs=1e-3)
         # Finger 1 did not move.
         assert fingers[1]["commanded_position"] == fingers[1]["open_angle"]
 
@@ -831,7 +831,7 @@ def test_session_logging_records_commands_telemetry_and_events(tmp_path):
         assert log_path.parent == tmp_path / "logs"
         assert cmd(client, {"command": "SET_MODE", "mode": "MANUAL"})["ok"]
         assert cmd(client, {"command": "ENABLE", "finger": 0})["ok"]
-        assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 100.0})["ok"]
+        assert cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 160.0})["ok"]
         assert not cmd(client, {"command": "SET_POSITION", "finger": 1, "position": 999.0})["ok"]
         assert cmd(client, {"command": "EMERGENCY_STOP", "reason": "log test"})["ok"]
         wait_until(lambda: log_path.exists() and log_path.stat().st_size > 0, timeout=2.0)
@@ -879,12 +879,12 @@ def test_finger_selection_limit_switch_and_workbench_assets(backend):
     assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 140.0})["ok"]
     wait_telemetry(client, lambda x: fingers_by_id(x)[2]["commanded_position"] < 170.0)
     sim.set_aux_input(2, False, 500)
-    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 20.0})["ok"]
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 141.0})["ok"]
     wait_telemetry(client, lambda x: fingers_by_id(x)[2]["moving"] is True)
     sim.set_aux_input(2, True, 600)
     t_lim = wait_telemetry(client, lambda x: fingers_by_id(x)[2]["limit_triggered"] is True)
     assert fingers_by_id(t_lim)[2]["limit_direction"] == -1
-    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 5.0})["code"] == "LIMIT_VIOLATION"
+    assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 140.0})["code"] == "LIMIT_VIOLATION"
     assert cmd(client, {"command": "SET_POSITION", "finger": 2, "position": 175.0})["ok"]
 
     # Manual finger toggle overrides Auto detection.

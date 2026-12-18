@@ -17,10 +17,10 @@ fingers:
     servo_gpio: 9
     current_gpio: 3
     input_gpio: 8
-    min_angle: 0.0
+    min_angle: 140.0
     max_angle: 180.0
-    open_angle: 150.0
-    closed_angle: 35.0
+    open_angle: 180.0
+    closed_angle: 140.0
     max_speed: 120.0
     max_accel: 360.0
     max_jerk: 1800.0
@@ -40,10 +40,10 @@ fingers:
     servo_gpio: 15
     current_gpio: 4
     input_gpio: 6
-    min_angle: 0.0
+    min_angle: 140.0
     max_angle: 180.0
-    open_angle: 160.0
-    closed_angle: 25.0
+    open_angle: 180.0
+    closed_angle: 140.0
     max_speed: 140.0
     max_accel: 420.0
     max_jerk: 2200.0
@@ -63,10 +63,10 @@ fingers:
     servo_gpio: 16
     current_gpio: 5
     input_gpio: 17
-    min_angle: 0.0
+    min_angle: 140.0
     max_angle: 180.0
-    open_angle: 160.0
-    closed_angle: 20.0
+    open_angle: 180.0
+    closed_angle: 140.0
     max_speed: 140.0
     max_accel: 420.0
     max_jerk: 2200.0
@@ -86,10 +86,10 @@ fingers:
     servo_gpio: 0
     current_gpio: 2
     input_gpio: 18
-    min_angle: 0.0
+    min_angle: 140.0
     max_angle: 180.0
-    open_angle: 155.0
-    closed_angle: 30.0
+    open_angle: 180.0
+    closed_angle: 140.0
     max_speed: 130.0
     max_accel: 400.0
     max_jerk: 2000.0
@@ -109,10 +109,10 @@ fingers:
     servo_gpio: 7
     current_gpio: 1
     input_gpio: 14
-    min_angle: 0.0
+    min_angle: 140.0
     max_angle: 180.0
-    open_angle: 150.0
-    closed_angle: 35.0
+    open_angle: 180.0
+    closed_angle: 140.0
     max_speed: 120.0
     max_accel: 380.0
     max_jerk: 1900.0

@@ -393,7 +393,7 @@ def test_smoothing_and_slew_rate_limiting():
         assert specs[1].min_angle <= current <= specs[1].max_angle
         prev = current
     # Still far from the closed target after 0.5 s at 60 deg/s.
-    assert prev > specs[1].closed_angle + 10.0
+    assert prev > specs[1].closed_angle + 5.0
 
 
 def test_mapper_rejects_bad_configuration():

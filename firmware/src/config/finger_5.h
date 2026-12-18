@@ -12,8 +12,8 @@ constexpr FingerConfig kFinger5Config = {
     hw::kDefaultPwmFrequencyHz, hw::kDefaultPwmResolutionBits,
     500, 2500, 0.0f, 180.0f, false,
 
-    0.0f, 180.0f,       // safe travel (full 0-180 servo range)
-    150.0f, 35.0f,      // open / closed [TODO calibrate]
+    140.0f, 180.0f,     // safe travel (servo 140-180, 40 deg swing)
+    180.0f, 140.0f,     // open / closed
 
     120.0f, 380.0f, 1900.0f,
     70.0f, 220.0f, 1000.0f,

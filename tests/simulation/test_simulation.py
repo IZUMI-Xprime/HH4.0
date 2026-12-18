@@ -99,7 +99,7 @@ def test_motion_profiles_are_smooth_monotonic_and_independent():
     for i, profile in enumerate(profiles):
         assert sim.handle_command({"command": "SET_PROFILE", "finger": i + 1, "profile": profile}, 0)["ok"]
     # Use the same target delta for the three profiled fingers.
-    targets = [100.0, 100.0, 100.0, 120.0, 120.0]
+    targets = [170.0, 170.0, 170.0, 172.0, 172.0]
     assert sim.handle_command({"command": "SET_POSITIONS", "positions": targets}, 0)["ok"]
     starts = [f.position for f in sim.fingers]
     first_steps = [None] * 5
@@ -135,8 +135,8 @@ def test_jog_clamping_and_per_finger_limits():
     sim = make_hand()
     setup_manual(sim)
     f = sim.fingers[1]
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 2, "position": 100.0}, 0)["ok"]
-    expected = 100.0
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 2, "position": 155.0}, 0)["ok"]
+    expected = 155.0
     for inc in (0.5, 1.0, 2.0, 5.0, 10.0, -0.5, -1.0, -2.0, -5.0, -10.0):
         r = sim.handle_command({"command": "JOG", "finger": 2, "delta": inc}, 0)
         expected += inc
@@ -148,15 +148,15 @@ def test_jog_clamping_and_per_finger_limits():
     assert r["ok"] and r["value"] == pytest.approx(f.min_angle)
     r = sim.handle_command({"command": "JOG", "finger": 2, "delta": 180.5}, 0)
     assert not r["ok"] and r["code"] == "OUT_OF_RANGE"
-    # All fingers default to full 0-180 deg limits while keeping independent open/closed angles.
-    assert all((fi.min_angle, fi.max_angle) == (0.0, 180.0) for fi in sim.fingers)
-    assert sim.fingers[0].open_angle != sim.fingers[1].open_angle
-    assert sim.fingers[4].closed_angle != sim.fingers[2].closed_angle
+    # All fingers default to 140-180 deg limits (40 deg servo swing) with per-finger speed limits.
+    assert all((fi.min_angle, fi.max_angle) == (140.0, 180.0) for fi in sim.fingers)
+    assert sim.fingers[0].max_speed != sim.fingers[1].max_speed
+    assert sim.fingers[4].max_speed != sim.fingers[2].max_speed
     # Disabled finger rejects motion; other fingers still work.
     assert sim.handle_command({"command": "DISABLE", "finger": 2}, 0)["ok"]
-    r = sim.handle_command({"command": "SET_POSITION", "finger": 2, "position": 90.0}, 0)
+    r = sim.handle_command({"command": "SET_POSITION", "finger": 2, "position": 160.0}, 0)
     assert not r["ok"] and r["code"] == "DISABLED"
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 90.0}, 0)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 160.0}, 0)["ok"]
 
 
 def test_current_adc_conversion_contact_and_force_calibration():
@@ -201,8 +201,8 @@ def test_overcurrent_fault_isolation_reset_and_grip_profiles():
     sim = make_hand()
     setup_manual(sim)
     # Drive finger 3 and finger 1; inject a severe overload on finger 3 only.
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 100.0}, 0)["ok"]
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 100.0}, 0)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 150.0}, 0)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 150.0}, 0)["ok"]
     max_before = sim.fingers[2].effective_max
     sim.inject_overload(3, 1.2)
     now = tick_until(sim, lambda: sim.fingers[2].fault, max_steps=500)
@@ -211,10 +211,10 @@ def test_overcurrent_fault_isolation_reset_and_grip_profiles():
     assert sim.fingers[2].effective_max == pytest.approx(max_before)
     assert sim.fingers[0].fault is False and sim.fingers[1].fault is False
     # Other fingers keep moving to their targets.
-    now = tick_until(sim, lambda: abs(sim.fingers[0].position - 100.0) < 0.05, start_ms=now, max_steps=3000)
-    assert abs(sim.fingers[0].position - 100.0) < 0.05
+    now = tick_until(sim, lambda: abs(sim.fingers[0].position - 150.0) < 0.05, start_ms=now, max_steps=3000)
+    assert abs(sim.fingers[0].position - 150.0) < 0.05
     # Faulted finger rejects motion; reset refused while overload present.
-    r = sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 80.0}, now)
+    r = sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 145.0}, now)
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
     r = sim.handle_command({"command": "RESET_FAULT", "finger": 3}, now)
     assert not r["ok"] and r["code"] == "FAULT_ACTIVE"
@@ -224,7 +224,7 @@ def test_overcurrent_fault_isolation_reset_and_grip_profiles():
     assert r["ok"]
     assert sim.fingers[2].fault is False and sim.fingers[2].enabled is False
     assert sim.handle_command({"command": "ENABLE", "finger": 3}, now + 20)["ok"]
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 80.0}, now + 20)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 3, "position": 145.0}, now + 20)["ok"]
 
     # Grip profiles only lower thresholds/speed; never exceed base limits.
     f = sim.fingers[0]
@@ -244,20 +244,20 @@ def test_camera_loss_estop_and_priority_direct():
     assert sim.handle_command({"command": "SET_MODE", "mode": "CAMERA"}, 0)["ok"]
     assert sim.handle_command({"command": "ENABLE", "finger": 0}, 0)["ok"]
     # Manual source rejected in CAMERA mode; camera source accepted.
-    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 120.0, "source": "manual"}, 0)
+    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 160.0, "source": "manual"}, 0)
     assert not r["ok"] and r["code"] == "WRONG_MODE"
-    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 120.0, "source": "camera"}, 100)
+    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 160.0, "source": "camera"}, 100)
     assert r["ok"]
     # HOLD behavior: timeout marks link lost, target unchanged.
     sim.tick(0.01, 100 + 751)
     assert sim.camera_link_lost is True
-    assert sim.fingers[0].target == pytest.approx(120.0)
+    assert sim.fingers[0].target == pytest.approx(160.0)
     # New camera command restores link.
-    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 110.0, "source": "camera"}, 900)
+    r = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 150.0, "source": "camera"}, 900)
     assert r["ok"] and sim.camera_link_lost is False
     # STOP behavior: timeout stops all targets at current position.
     assert sim.handle_command({"command": "SET_SAFE_BEHAVIOR", "behavior": "stop"}, 900)["ok"]
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 140.0, "source": "camera"}, 910)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 145.0, "source": "camera"}, 910)["ok"]
     sim.tick(0.01, 910 + 751)
     assert sim.camera_link_lost is True
     for f in sim.fingers:
@@ -288,7 +288,7 @@ def test_camera_loss_estop_and_priority_direct():
 def test_gesture_recording_playback_and_storage_limits():
     sim = make_hand()
     setup_manual(sim)
-    pose = [90.0, 100.0, 110.0, 120.0, 100.0]
+    pose = [145.0, 150.0, 155.0, 160.0, 165.0]
     assert sim.handle_command({"command": "SET_POSITIONS", "positions": pose}, 0)["ok"]
     assert sim.handle_command({"command": "SAVE_POSE", "name": "custom_pose"}, 0)["ok"]
     r = sim.handle_command({"command": "SAVE_POSE", "name": "open_hand"}, 0)
@@ -362,28 +362,28 @@ def test_invalid_commands_and_calibration_gating_direct():
     assert not r["ok"] and r["code"] == "WRONG_MODE"
     assert sim.handle_command({"command": "SET_MODE", "mode": "CALIBRATION"}, 0)["ok"]
     assert sim.handle_command({"command": "ENABLE", "finger": 0}, 0)["ok"]
-    # Move finger 1 to 130, then capture open/closed and limits.
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 130.0}, 0)["ok"]
-    tick_until(sim, lambda: abs(sim.fingers[0].position - 130.0) < 0.05, max_steps=4000)
+    # Move finger 1 to 170, then capture open/closed and limits.
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 170.0}, 0)["ok"]
+    tick_until(sim, lambda: abs(sim.fingers[0].position - 170.0) < 0.05, max_steps=4000)
     assert sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_open"}, 0)["ok"]
     assert sim.fingers[0].open_calibrated is True and sim.fingers[0].calibrated is False
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 45.0}, 0)["ok"]
-    tick_until(sim, lambda: abs(sim.fingers[0].position - 45.0) < 0.05, max_steps=4000)
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 145.0}, 0)["ok"]
+    tick_until(sim, lambda: abs(sim.fingers[0].position - 145.0) < 0.05, max_steps=4000)
     assert sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_closed"}, 0)["ok"]
     assert sim.fingers[0].calibrated is True
-    assert sim.fingers[0].open_angle == pytest.approx(130.0, abs=0.05)
-    assert sim.fingers[0].closed_angle == pytest.approx(45.0, abs=0.05)
+    assert sim.fingers[0].open_angle == pytest.approx(170.0, abs=0.05)
+    assert sim.fingers[0].closed_angle == pytest.approx(145.0, abs=0.05)
     r = sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 170, "max": 10}, 0)
     assert not r["ok"] and r["code"] == "LIMIT_VIOLATION"
     r = sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": -5, "max": 170}, 0)
     assert not r["ok"] and r["code"] == "LIMIT_VIOLATION"
-    assert sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 10, "max": 170}, 0)["ok"]
-    assert (sim.fingers[0].min_angle, sim.fingers[0].max_angle) == (10.0, 170.0)
-    # Other fingers keep their own 0-180 limits and remain uncalibrated.
-    assert (sim.fingers[1].min_angle, sim.fingers[1].max_angle) == (0.0, 180.0)
+    assert sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_limits", "min": 140, "max": 180}, 0)["ok"]
+    assert (sim.fingers[0].min_angle, sim.fingers[0].max_angle) == (140.0, 180.0)
+    # Other fingers keep their own 140-180 limits and remain uncalibrated.
+    assert (sim.fingers[1].min_angle, sim.fingers[1].max_angle) == (140.0, 180.0)
     assert sim.fingers[1].calibrated is False
     # Baseline capture refused while moving, accepted when still.
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 100.0}, 0)["ok"]
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 150.0}, 0)["ok"]
     sim.tick(0.01, 10)
     r = sim.handle_command({"command": "CALIBRATE", "finger": 1, "action": "set_current_baseline"}, 10)
     assert not r["ok"] and r["code"] == "BUSY"
@@ -458,22 +458,22 @@ def test_limit_switches_and_finger_selection_direct():
 
     # Move off home switch, release to HIGH, then trip HIGH->LOW limit while moving.
     assert sim.handle_command({"command": "ENABLE", "finger": 1}, 20)["ok"]
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 100.0}, 20)["ok"]
-    for step in range(10):
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 140.0}, 20)["ok"]
+    for step in range(40):
         sim.tick(0.01, 30 + step * 10)
-    sim.set_aux_input(1, False, 150)
-    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 160.0}, 160)["ok"]
+    sim.set_aux_input(1, False, 450)
+    assert sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 175.0}, 460)["ok"]
     for step in range(5):
-        sim.tick(0.01, 170 + step * 10)
-    sim.set_aux_input(1, True, 230)
+        sim.tick(0.01, 470 + step * 10)
+    sim.set_aux_input(1, True, 530)
     assert sim.fingers[0].limit_triggered is True
     assert sim.fingers[0].limit_hit_dir == 1
     assert not sim.fingers[0].moving
 
     # Further forward move blocked with LIMIT_VIOLATION; reverse backoff allowed.
-    blocked = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 170.0}, 240)
+    blocked = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 179.0}, 240)
     assert not blocked["ok"] and blocked["code"] == "LIMIT_VIOLATION"
-    rev = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 5.0}, 250)
+    rev = sim.handle_command({"command": "SET_POSITION", "finger": 1, "position": 145.0}, 250)
     assert rev["ok"]
     sim.set_aux_input(1, False, 260)
     assert sim.fingers[0].limit_triggered is False

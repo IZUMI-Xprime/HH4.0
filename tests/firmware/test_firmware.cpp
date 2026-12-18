@@ -195,7 +195,7 @@ void test_hardware_config_and_finger_instances() {
         CHECK(c.name != nullptr && std::strlen(c.name) > 0);
         CHECK_NEAR(c.shunt_ohms, hw::kShuntBankOhms, 1e-6);
         CHECK(c.min_angle_deg < c.max_angle_deg);
-        CHECK_NEAR(c.min_angle_deg, 0.0f, 1e-6);
+        CHECK_NEAR(c.min_angle_deg, 140.0f, 1e-6);
         CHECK_NEAR(c.max_angle_deg, 180.0f, 1e-6);
         CHECK(c.open_angle_deg >= c.min_angle_deg && c.open_angle_deg <= c.max_angle_deg);
         CHECK(c.closed_angle_deg >= c.min_angle_deg && c.closed_angle_deg <= c.max_angle_deg);
@@ -205,7 +205,7 @@ void test_hardware_config_and_finger_instances() {
         CHECK(!c.has_force_calibration);
     }
     // Per-finger differences are real, not a shared identical config copy.
-    CHECK(finger_config::kConfigs[0].open_angle_deg != finger_config::kConfigs[1].open_angle_deg);
+    CHECK(finger_config::kConfigs[0].max_speed_deg_s != finger_config::kConfigs[1].max_speed_deg_s);
     CHECK(finger_config::kConfigs[4].max_current_a != finger_config::kConfigs[0].max_current_a);
 }
 
@@ -238,32 +238,32 @@ void test_individual_finger_movement() {
     CHECK(rig.pwm[0].last_bits == rig.hand.config(0)->pwm_resolution_bits);
 
     const float start_other = rig.hand.finger(1).getPosition();
-    CHECK(rig.hand.setPosition(1, 100.0f, CommandSource::MANUAL, 10).ok());
+    CHECK(rig.hand.setPosition(1, 160.0f, CommandSource::MANUAL, 10).ok());
     const uint16_t raw[5] = {kIdleRaw[0], kIdleRaw[1], kIdleRaw[2], kIdleRaw[3], kIdleRaw[4]};
     rig.update_n(1, raw);
     const float after_one = rig.hand.finger(0).getPosition();
     CHECK(after_one < rig.hand.config(0)->open_angle_deg);
-    CHECK(after_one > 100.0f);  // smooth trajectory, not an instant jump
+    CHECK(after_one > 160.0f);  // smooth trajectory, not an instant jump
     CHECK(rig.hand.finger(0).isMoving());
 
     CHECK(rig.settle());
-    CHECK_NEAR(rig.hand.finger(0).getPosition(), 100.0f, 1e-3);
-    CHECK_NEAR(rig.hand.finger(0).getTarget(), 100.0f, 1e-4);
+    CHECK_NEAR(rig.hand.finger(0).getPosition(), 160.0f, 1e-3);
+    CHECK_NEAR(rig.hand.finger(0).getTarget(), 160.0f, 1e-4);
     CHECK_NEAR(rig.hand.finger(1).getPosition(), start_other, 1e-4);
     CHECK(!rig.hand.finger(1).isEnabled());
     CHECK(rig.pwm[1].write_calls == 0);
-    CHECK(rig.pwm[0].last_pulse == ServoManager::angleToPulseUs(*rig.hand.config(0), 100.0f));
+    CHECK(rig.pwm[0].last_pulse == ServoManager::angleToPulseUs(*rig.hand.config(0), 160.0f));
 
     // Disabling one finger stops it without disturbing an active neighbour.
     CHECK(rig.hand.enableFinger(2, CommandSource::MANUAL).ok());
-    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 2000).ok());
-    CHECK(rig.hand.setPosition(2, 40.0f, CommandSource::MANUAL, 2000).ok());
+    CHECK(rig.hand.setPosition(1, 175.0f, CommandSource::MANUAL, 2000).ok());
+    CHECK(rig.hand.setPosition(2, 145.0f, CommandSource::MANUAL, 2000).ok());
     rig.update_n(3, raw);
     CHECK(rig.hand.disableFinger(1, CommandSource::MANUAL).ok());
     const float stopped_at = rig.hand.finger(0).getPosition();
     CHECK(rig.settle());
     CHECK_NEAR(rig.hand.finger(0).getPosition(), stopped_at, 1e-4);
-    CHECK_NEAR(rig.hand.finger(1).getPosition(), 40.0f, 1e-3);
+    CHECK_NEAR(rig.hand.finger(1).getPosition(), 145.0f, 1e-3);
     CHECK(rig.hand.finger(0).getStatus().target_position == stopped_at);
 }
 
@@ -273,7 +273,7 @@ void test_five_finger_simultaneous() {
     CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 0).ok());
     CHECK(rig.hand.enableAll(CommandSource::MANUAL).ok());
     for (int i = 0; i < 5; ++i) CHECK(rig.pwm[i].attached);
-    const float targets[5] = {60.0f, 90.0f, 120.0f, 75.0f, 100.0f};
+    const float targets[5] = {150.0f, 155.0f, 160.0f, 150.0f, 155.0f};
     const OpResult r = rig.hand.setPositions(targets, CommandSource::MANUAL, 10);
     CHECK(r.ok());
     CHECK_NEAR(r.value, 5.0f, 1e-6);
@@ -290,7 +290,7 @@ void test_five_finger_simultaneous() {
         CHECK(rig.pwm[i].last_pulse == ServoManager::angleToPulseUs(*rig.hand.config(i), targets[i]));
     }
     // One invalid element rejects the whole SET_POSITIONS request.
-    const float bad_targets[5] = {80.0f, 80.0f, 900.0f, 80.0f, 80.0f};
+    const float bad_targets[5] = {150.0f, 150.0f, 900.0f, 150.0f, 150.0f};
     const OpResult bad = rig.hand.setPositions(bad_targets, CommandSource::MANUAL, 50000);
     CHECK(!bad.ok());
     CHECK(bad.code == ResultCode::OUT_OF_RANGE);
@@ -309,10 +309,10 @@ void test_jog_controls() {
     CHECK(rig.begin_default());
     CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 0).ok());
     CHECK(rig.hand.enableFinger(1, CommandSource::MANUAL).ok());
-    CHECK(rig.hand.setPosition(1, 90.0f, CommandSource::MANUAL, 1).ok());
+    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 1).ok());
     CHECK(rig.settle());
     CHECK(rig.hand.setSpeed(1, 50.0f, 300.0f, 1500.0f, true, true, CommandSource::MANUAL).ok());
-    float expected = 90.0f;
+    float expected = 150.0f;
     for (float inc : {0.5f, 1.0f, 2.0f, 5.0f, 10.0f}) {
         const OpResult r = rig.hand.jog(1, inc, CommandSource::MANUAL, 5000);
         expected += inc;
@@ -344,14 +344,14 @@ void test_jog_controls() {
     CHECK(rig.hand.jog(9, 1.0f, CommandSource::MANUAL, 7400).code == ResultCode::UNKNOWN_FINGER);
     CHECK(rig.hand.jog(2, 1.0f, CommandSource::MANUAL, 7500).code == ResultCode::DISABLED_STATE);
     // Jog motion follows the trajectory planner.
-    CHECK(rig.hand.setPosition(1, 90.0f, CommandSource::MANUAL, 8000).ok());
+    CHECK(rig.hand.setPosition(1, 160.0f, CommandSource::MANUAL, 8000).ok());
     CHECK(rig.settle());
     CHECK(rig.hand.jog(1, 2.0f, CommandSource::MANUAL, 9000).ok());
     const uint16_t raw[5] = {kIdleRaw[0], kIdleRaw[1], kIdleRaw[2], kIdleRaw[3], kIdleRaw[4]};
     rig.update_n(1, raw);
-    CHECK(rig.hand.finger(0).getPosition() > 90.0f && rig.hand.finger(0).getPosition() < 92.0f);
+    CHECK(rig.hand.finger(0).getPosition() > 160.0f && rig.hand.finger(0).getPosition() < 162.0f);
     CHECK(rig.settle());
-    CHECK_NEAR(rig.hand.finger(0).getPosition(), 92.0f, 1e-3);
+    CHECK_NEAR(rig.hand.finger(0).getPosition(), 162.0f, 1e-3);
 }
 
 void test_servo_calibration_and_pwm() {
@@ -378,26 +378,26 @@ void test_servo_calibration_and_pwm() {
     CHECK(rig.begin_default());
     CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 0).ok());
     CHECK(rig.hand.enableFinger(1, CommandSource::MANUAL).ok());
-    CHECK(rig.hand.setPosition(1, 140.0f, CommandSource::MANUAL, 1).ok());
+    CHECK(rig.hand.setPosition(1, 170.0f, CommandSource::MANUAL, 1).ok());
     CHECK(rig.settle());
     // Calibration commands are rejected outside CALIBRATION mode.
     CHECK(rig.hand.calibrateOpen(1, CommandSource::MANUAL).code == ResultCode::WRONG_MODE);
     CHECK(rig.hand.setMode(OperatingMode::CALIBRATION, CommandSource::MANUAL, 10000).ok());
     CHECK(rig.hand.calibrateOpen(1, CommandSource::MANUAL).ok());
     CHECK(!rig.hand.finger(0).getStatus().calibrated);
-    CHECK(rig.hand.calibrateLimits(1, 0.0f, 170.0f, CommandSource::MANUAL).ok());
-    OpResult bad_limits = rig.hand.calibrateLimits(1, 170.0f, 10.0f, CommandSource::MANUAL);
+    CHECK(rig.hand.calibrateLimits(1, 140.0f, 180.0f, CommandSource::MANUAL).ok());
+    OpResult bad_limits = rig.hand.calibrateLimits(1, 180.0f, 140.0f, CommandSource::MANUAL);
     CHECK(bad_limits.code == ResultCode::LIMIT_VIOLATION);
-    CHECK(rig.hand.setPosition(1, 40.0f, CommandSource::MANUAL, 11000).ok());
+    CHECK(rig.hand.setPosition(1, 145.0f, CommandSource::MANUAL, 11000).ok());
     CHECK(rig.settle());
     CHECK(rig.hand.calibrateClosed(1, CommandSource::MANUAL).ok());
     FingerStatus st = rig.hand.finger(0).getStatus();
     CHECK(st.calibrated);
     CHECK(st.open_calibrated && st.closed_calibrated);
-    CHECK_NEAR(rig.hand.config(0)->open_angle_deg, 140.0f, 1e-3);
-    CHECK_NEAR(rig.hand.config(0)->closed_angle_deg, 40.0f, 1e-3);
+    CHECK_NEAR(rig.hand.config(0)->open_angle_deg, 170.0f, 1e-3);
+    CHECK_NEAR(rig.hand.config(0)->closed_angle_deg, 145.0f, 1e-3);
     // Restore original calibration limits so later tests are unaffected.
-    CHECK(rig.hand.calibrateLimits(1, 0.0f, 180.0f, CommandSource::MANUAL).ok());
+    CHECK(rig.hand.calibrateLimits(1, 140.0f, 180.0f, CommandSource::MANUAL).ok());
     // Current baseline calibration in CALIBRATION mode.
     CHECK(rig.hand.calibrateCurrentBaseline(1, CommandSource::MANUAL).ok());
     CHECK(rig.hand.finger(0).getStatus().baseline_calibrated);
@@ -516,7 +516,7 @@ void test_overcurrent_protection_and_isolation() {
     CHECK(rig.begin_default());
     CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 0).ok());
     CHECK(rig.hand.enableAll(CommandSource::MANUAL).ok());
-    float targets[5] = {80.0f, 100.0f, 90.0f, 100.0f, 100.0f};
+    float targets[5] = {150.0f, 155.0f, 150.0f, 155.0f, 155.0f};
     CHECK(rig.hand.setPositions(targets, CommandSource::MANUAL, 10).ok());
     const float max_before = rig.hand.finger(1).getMaxCurrent();
 
@@ -564,7 +564,7 @@ void test_overcurrent_protection_and_isolation() {
     CHECK_NEAR(rig.hand.finger(3).getPosition(), targets[3], 1e-2);
     CHECK_NEAR(rig.hand.finger(4).getPosition(), targets[4], 1e-2);
     // Faulted finger ignores motion until reset + explicit re-enable.
-    CHECK(rig.hand.setPosition(2, 60.0f, CommandSource::MANUAL, rig.now_ms).code == ResultCode::FAULT_ACTIVE);
+    CHECK(rig.hand.setPosition(2, 150.0f, CommandSource::MANUAL, rig.now_ms).code == ResultCode::FAULT_ACTIVE);
 
     // Reset is refused while the overload is still present.
     raw[1] = rawForAmps(1.0f);
@@ -577,7 +577,7 @@ void test_overcurrent_protection_and_isolation() {
     CHECK(!rig.hand.finger(1).hasFault());
     CHECK(!rig.hand.finger(1).isEnabled());  // explicit re-enable required
     CHECK(rig.hand.enableFinger(2, CommandSource::MANUAL).ok());
-    CHECK(rig.hand.setPosition(2, 120.0f, CommandSource::MANUAL, rig.now_ms).ok());
+    CHECK(rig.hand.setPosition(2, 150.0f, CommandSource::MANUAL, rig.now_ms).ok());
 
     // Grip profiles only lower current protection thresholds and speed.
     Rig gentle;
@@ -658,7 +658,7 @@ void test_motion_profiles_and_control_priority() {
     // Control arbitration: only the active mode's source may move the hand.
     CHECK(rig.hand.setMode(OperatingMode::CAMERA, CommandSource::MANUAL, 100).ok());
     CHECK(rig.hand.setPosition(1, 100.0f, CommandSource::MANUAL, 110).code == ResultCode::WRONG_MODE);
-    const float camera_targets[5] = {120.0f, 120.0f, 120.0f, 120.0f, 120.0f};
+    const float camera_targets[5] = {160.0f, 160.0f, 160.0f, 160.0f, 160.0f};
     CHECK(rig.hand.setPositions(camera_targets, CommandSource::CAMERA, 120).ok());
     CHECK(rig.hand.setPositions(camera_targets, CommandSource::MANUAL, 130).code == ResultCode::WRONG_MODE);
     // Camera source cannot switch modes or clear e-stop.
@@ -691,19 +691,19 @@ void test_camera_link_loss_and_recovery() {
     CHECK(rig.hand.enableAll(CommandSource::MANUAL).ok());
     // HOLD (default) behavior: last target stays, link timeout is reported.
     CHECK(rig.hand.cameraLossBehavior() == CameraLossBehavior::HOLD_LAST_POSITION);
-    const float targets[5] = {100.0f, 100.0f, 100.0f, 100.0f, 100.0f};
+    const float targets[5] = {160.0f, 160.0f, 160.0f, 160.0f, 160.0f};
     CHECK(rig.hand.setPositions(targets, CommandSource::CAMERA, 100).ok());
     CHECK(!rig.hand.cameraLinkLost());
     const uint16_t raw[5] = {kIdleRaw[0], kIdleRaw[1], kIdleRaw[2], kIdleRaw[3], kIdleRaw[4]};
     rig.now_ms = 100;
     rig.update_n(5, raw);  // to ~150 ms, before the 750 ms timeout
     CHECK(!rig.hand.cameraLinkLost());
-    CHECK(rig.hand.finger(0).getTarget() == 100.0f);
+    CHECK(rig.hand.finger(0).getTarget() == 160.0f);
     rig.now_ms = 100 + hw::kCameraCommandTimeoutMs + 1;
     rig.hand.update(0.01f, raw, rig.now_ms);
     CHECK(rig.hand.cameraLinkLost());
     // HOLD behavior did not stop or zero the fingers; last target is preserved.
-    for (int i = 0; i < 5; ++i) CHECK_NEAR(rig.hand.finger(i).getTarget(), 100.0f, 1e-4);
+    for (int i = 0; i < 5; ++i) CHECK_NEAR(rig.hand.finger(i).getTarget(), 160.0f, 1e-4);
     HandEvent ev;
     bool lost_event = false;
     while (rig.hand.popEvent(ev)) {
@@ -711,7 +711,7 @@ void test_camera_link_loss_and_recovery() {
     }
     CHECK(lost_event);
     // A new camera command restores the link.
-    CHECK(rig.hand.setPosition(1, 120.0f, CommandSource::CAMERA, rig.now_ms + 10).ok());
+    CHECK(rig.hand.setPosition(1, 165.0f, CommandSource::CAMERA, rig.now_ms + 10).ok());
     CHECK(!rig.hand.cameraLinkLost());
 
     // STOP behavior: on timeout all fingers stop where they are.
@@ -743,7 +743,7 @@ void test_gesture_recording_and_playback() {
         CHECK(lib.find(name) != nullptr);
     }
     // Move to a custom pose and record it.
-    const float pose[5] = {70.0f, 120.0f, 140.0f, 90.0f, 60.0f};
+    const float pose[5] = {150.0f, 160.0f, 165.0f, 155.0f, 150.0f};
     CHECK(rig.hand.setPositions(pose, CommandSource::MANUAL, 10).ok());
     CHECK(rig.settle());
     CHECK(rig.hand.savePose("custom_pose", CommandSource::MANUAL).ok());
@@ -798,13 +798,13 @@ void test_modular_finger_removal() {
     const OpResult enabled = hand.enableAll(CommandSource::MANUAL);
     CHECK(enabled.ok());
     CHECK_NEAR(enabled.value, 4.0f, 1e-6);
-    const float targets[5] = {100.0f, 100.0f, 900.0f, 100.0f, 100.0f};
+    const float targets[5] = {150.0f, 150.0f, 900.0f, 150.0f, 150.0f};
     // Unavailable finger 3 is skipped even if its slot holds a bad value;
     // present fingers still move.
     const OpResult r = hand.setPositions(targets, CommandSource::MANUAL, 10);
     CHECK(r.ok());
-    CHECK(!hand.setPosition(3, 90.0f, CommandSource::MANUAL, 20).ok());
-    CHECK(hand.setPosition(3, 90.0f, CommandSource::MANUAL, 20).code == ResultCode::NOT_READY);
+    CHECK(!hand.setPosition(3, 150.0f, CommandSource::MANUAL, 20).ok());
+    CHECK(hand.setPosition(3, 150.0f, CommandSource::MANUAL, 20).code == ResultCode::NOT_READY);
     CHECK(!hand.jog(3, 1.0f, CommandSource::MANUAL, 30).ok());
     const uint16_t raw[5] = {kIdleRaw[0], kIdleRaw[1], kIdleRaw[2], kIdleRaw[3], kIdleRaw[4]};
     for (int i = 0; i < 4000; ++i) {
@@ -815,10 +815,10 @@ void test_modular_finger_removal() {
         if (!moving) break;
         hand.update(0.01f, raw, 100 + i * 10);
     }
-    CHECK_NEAR(hand.finger(0).getPosition(), 100.0f, 1e-2);
-    CHECK_NEAR(hand.finger(1).getPosition(), 100.0f, 1e-2);
-    CHECK_NEAR(hand.finger(3).getPosition(), 100.0f, 1e-2);
-    CHECK_NEAR(hand.finger(4).getPosition(), 100.0f, 1e-2);
+    CHECK_NEAR(hand.finger(0).getPosition(), 150.0f, 1e-2);
+    CHECK_NEAR(hand.finger(1).getPosition(), 150.0f, 1e-2);
+    CHECK_NEAR(hand.finger(3).getPosition(), 150.0f, 1e-2);
+    CHECK_NEAR(hand.finger(4).getPosition(), 150.0f, 1e-2);
     CHECK(pwm[2].attach_calls == 0);
 
     // Also verify individual finger config edits are isolated.
@@ -886,14 +886,14 @@ void test_communication_protocol() {
         CHECK(parseLast(tx, doc));
         CHECK(doc["ok"].as<bool>() == true);
     }
-    comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":1,\"position\":90}", 50);
-    CHECK(rig.hand.finger(0).getTarget() == 90.0f);
+    comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":1,\"position\":160}", 50);
+    CHECK(rig.hand.finger(0).getTarget() == 160.0f);
     comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":1,\"position\":999}", 60);
     CHECK(std::strcmp(responseCode(tx), "OUT_OF_RANGE") == 0);
-    CHECK(rig.hand.finger(0).getTarget() == 90.0f);  // rejected command did not bypass limits
+    CHECK(rig.hand.finger(0).getTarget() == 160.0f);  // rejected command did not bypass limits
     comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":99,\"position\":90}", 61);
     CHECK(std::strcmp(responseCode(tx), "UNKNOWN_FINGER") == 0);
-    comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":2,\"position\":90}", 62);
+    comm.processLine("{\"command\":\"SET_POSITION\",\"finger\":2,\"position\":160}", 62);
     CHECK(std::strcmp(responseCode(tx), "DISABLED") == 0);
     comm.processLine("{\"command\":\"JOG\",\"finger\":1,\"delta\":999}", 63);
     CHECK(std::strcmp(responseCode(tx), "OUT_OF_RANGE") == 0);
@@ -905,7 +905,7 @@ void test_communication_protocol() {
     comm.processLine("{\"command\":\"SET_MODE\",\"mode\":\"CAMERA\",\"source\":\"camera\"}", 66);
     CHECK(std::strcmp(responseCode(tx), "SOURCE_NOT_ALLOWED") == 0);
     comm.processLine("{\"command\":\"SET_MODE\",\"mode\":\"CAMERA\"}", 67);
-    comm.processLine("{\"command\":\"SET_POSITIONS\",\"positions\":[100,100,100,100,100],\"source\":\"camera\"}", 68);
+    comm.processLine("{\"command\":\"SET_POSITIONS\",\"positions\":[160,160,160,160,160],\"source\":\"camera\"}", 68);
     {
         JsonDocument doc;
         CHECK(parseLast(tx, doc));
@@ -1004,22 +1004,22 @@ void test_limit_switches_and_finger_selection() {
     // Finger 1 rests on its home switch (LOW) at scan time, so it can move off home without stalling.
     CHECK(rig.hand.setMode(OperatingMode::MANUAL, CommandSource::MANUAL, 20).ok());
     CHECK(rig.hand.enableFinger(1, CommandSource::MANUAL).ok());
-    CHECK(rig.hand.setPosition(1, 90.0f, CommandSource::MANUAL, 30).ok());
+    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 30).ok());
     rig.update_n(15, kIdleRaw, 0.01f);
     CHECK(rig.hand.finger(0).getPosition() > 1.0f);
 
-    // Clear home switch (HIGH), continue increasing toward 150, then trip active-LOW limit switch.
+    // Clear home switch (HIGH), continue increasing toward 179, then trip active-LOW limit switch.
     rig.hand.setAuxInput(0, false, 200);
     CHECK(!rig.hand.limitTriggered(0));
-    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 210).ok());
+    CHECK(rig.hand.setPosition(1, 179.0f, CommandSource::MANUAL, 210).ok());
     rig.update_n(5, kIdleRaw, 0.01f);
     rig.hand.setAuxInput(0, true, 260);
     CHECK(rig.hand.limitTriggered(0));
     CHECK(rig.hand.limitHitDirection(0) == 1);
     CHECK(!rig.hand.finger(0).isMoving());
     // Advancing further in +direction is blocked; reversing off switch is permitted.
-    CHECK(rig.hand.setPosition(1, 165.0f, CommandSource::MANUAL, 270).code == ResultCode::LIMIT_VIOLATION);
-    CHECK(rig.hand.setPosition(1, 10.0f, CommandSource::MANUAL, 275).ok());
+    CHECK(rig.hand.setPosition(1, 179.5f, CommandSource::MANUAL, 270).code == ResultCode::LIMIT_VIOLATION);
+    CHECK(rig.hand.setPosition(1, 150.0f, CommandSource::MANUAL, 275).ok());
     rig.hand.setAuxInput(0, false, 300);
     CHECK(!rig.hand.limitTriggered(0));
 
