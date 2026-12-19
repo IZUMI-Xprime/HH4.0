@@ -42,6 +42,7 @@
     urdfGroup: null,
     gridHelper: null,
     joints: new Map(), // joint_name -> { group, baseQuat, axis, currentAngle, targetAngle, materials, fingerId }
+    fingerRoots: new Map(), // finger_id -> top-level Three.Group under base_link (includes finger_base_*)
     lastFrame: 0,
     orbit: { target: [0.035, 0.0, 0.0], azimuth: 0.82, elevation: 0.38, distance: 0.40 },
     defaultOrbit: { target: [0.035, 0.0, 0.0], azimuth: 0.82, elevation: 0.38, distance: 0.40 },
@@ -188,6 +189,7 @@
   function setConnection(status, label) {
     state.wsStatus = status;
     const chip = $("conn-chip");
+    if (!chip) return;
     chip.dataset.state = status;
     chip.textContent = label || status.toUpperCase();
   }
@@ -195,25 +197,30 @@
   function updateTopChips() {
     const sim = state.simulated;
     const sourceChip = $("source-chip");
-    if (sim === true) {
-      sourceChip.textContent = "SIMULATED DATA";
-      sourceChip.className = "chip chip-sim";
-    } else if (sim === false) {
-      sourceChip.textContent = "HARDWARE TELEMETRY";
-      sourceChip.className = "chip chip-hw";
-    } else {
-      sourceChip.textContent = "SOURCE --";
-      sourceChip.className = "chip chip-muted";
+    if (sourceChip) {
+      if (sim === true) {
+        sourceChip.textContent = "SIMULATED DATA";
+        sourceChip.className = "chip chip-sim";
+      } else if (sim === false) {
+        sourceChip.textContent = "HARDWARE TELEMETRY";
+        sourceChip.className = "chip chip-hw";
+      } else {
+        sourceChip.textContent = "SOURCE --";
+        sourceChip.className = "chip chip-muted";
+      }
     }
     const t = state.telemetry;
     const modeChip = $("mode-chip");
-    modeChip.textContent = t && t.mode ? "MODE " + String(t.mode).toUpperCase() : "MODE --";
-    modeChip.className = "chip" + (t && t.mode === "SAFE" ? " chip-sim" : " chip-muted");
+    if (modeChip) {
+      modeChip.textContent = t && t.mode ? "MODE " + String(t.mode).toUpperCase() : "MODE --";
+      modeChip.className = "chip" + (t && t.mode === "SAFE" ? " chip-sim" : " chip-muted");
+    }
     const estop = Boolean(t && t.estop);
-    $("estop-chip").classList.toggle("hidden", !estop);
+    const estopChip = $("estop-chip");
+    if (estopChip) estopChip.classList.toggle("hidden", !estop);
     const colChip = $("collision-chip");
     if (colChip) {
-      const enabled = !t || t.collision_avoidance_enabled !== false;
+      const enabled = Boolean(t && t.collision_avoidance_enabled === true);
       const fingers = t && Array.isArray(t.fingers) ? t.fingers : [];
       const avoiding = fingers.some((f) => f && f.collision_avoided);
       const minClr = t ? Number(t.min_finger_clearance_mm) : NaN;
@@ -234,9 +241,11 @@
       }
     }
     const banner = $("estop-banner");
-    banner.classList.toggle("hidden", !estop);
-    if (estop) {
-      $("estop-reason").textContent = t.estop_reason ? "(" + t.estop_reason + ")" : "";
+    if (banner) {
+      banner.classList.toggle("hidden", !estop);
+      if (estop && $("estop-reason")) {
+        $("estop-reason").textContent = t.estop_reason ? "(" + t.estop_reason + ")" : "";
+      }
     }
   }
 
@@ -270,11 +279,12 @@
 
   function buildJointRows() {
     const list = $("joint-list");
+    if (!list) return;
     list.innerHTML = "";
     state.rows.clear();
     const joints = Array.isArray(state.mapping.joints) ? state.mapping.joints.slice() : [];
     joints.sort((a, b) => Number(a.finger_id) - Number(b.finger_id));
-    $("joint-count").textContent = joints.length + " joints";
+    if ($("joint-count")) $("joint-count").textContent = joints.length + " joints";
 
     for (const entry of joints) {
       const fIdx = Math.max(0, Math.min(4, Number(entry.finger_id) - 1));
@@ -441,6 +451,14 @@
         }
       }
     }
+
+    // Hide the entire finger (including its finger_base_* mount) when unavailable / limit switch not detected.
+    if (state.fingerRoots && state.fingerRoots.size) {
+      for (const [fingerId, rootGroup] of state.fingerRoots) {
+        const finger = fingersById.get(Number(fingerId));
+        rootGroup.visible = Boolean(finger && finger.available !== false);
+      }
+    }
   }
 
   // --------------------------------------------------------------- WebSocket -
@@ -460,7 +478,7 @@
       applyTelemetryToHud();
       applyTelemetryToScene();
       updateTopChips();
-      $("last-update").textContent = new Date().toLocaleTimeString();
+      if ($("last-update")) $("last-update").textContent = new Date().toLocaleTimeString();
       return;
     }
     if (msg.type === "device_status" && msg.data) {
@@ -527,7 +545,7 @@
     box.getCenter(center);
     box.getSize(size);
     const maxDim = Math.max(size.x, size.y, size.z, 0.08);
-    const dist = clamp(maxDim * 2.1, 0.16, 2.5);
+    const dist = clamp(maxDim * 3.0, 0.22, 3.0);
     state.defaultOrbit = {
       target: [center.x, center.y, center.z],
       azimuth: 0.82,
@@ -712,7 +730,10 @@
       if (!childNames.has(lname)) urdfRoot.add(lGroup);
     }
 
-    // Collect materials downstream per mapped joint.
+    // Collect materials downstream per mapped joint and map each finger to its root subtree under base_link.
+    state.fingerRoots.clear();
+    const baseFrameName = (state.mapping && state.mapping.base_frame) || "base_link";
+    const baseLinkGroup = linkGroups.get(baseFrameName) || null;
     for (const jn of jointNodes) {
       const mapping = mapByJoint.get(jn.jname);
       if (!mapping) continue;
@@ -726,6 +747,22 @@
         materials: mats,
         fingerId: mapping.finger_id,
       });
+      // Walk up from this joint until its direct parent is base_link (gives base1..base5 -> finger_base_*).
+      let cur = jn.jGroup;
+      let chosen = null;
+      while (cur && cur.parent) {
+        if (baseLinkGroup && cur.parent === baseLinkGroup) {
+          chosen = cur;
+          break;
+        }
+        if (cur.parent === urdfRoot) {
+          break;
+        }
+        cur = cur.parent;
+      }
+      if (chosen && !state.fingerRoots.has(Number(mapping.finger_id))) {
+        state.fingerRoots.set(Number(mapping.finger_id), chosen);
+      }
     }
 
     if (meshPromises.length) await Promise.all(meshPromises);
@@ -736,18 +773,24 @@
   function initScene() {
     if (!window.THREE) {
       const fatal = $("fatal");
-      fatal.textContent = "Three.js failed to load. Expected vendor file /twin/three.min.js.";
-      fatal.classList.remove("hidden");
+      if (fatal) {
+        fatal.textContent = "Three.js failed to load. Expected vendor file /twin/three.min.js.";
+        fatal.classList.remove("hidden");
+      }
       return false;
     }
     const canvas = $("twin-canvas");
+    if (!canvas) return false;
+    const box = canvas.parentElement || document.body;
+    const cw = Math.max(200, (box && box.clientWidth) || window.innerWidth);
+    const ch = Math.max(180, (box && box.clientHeight) || window.innerHeight);
     renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(window.innerWidth, window.innerHeight, false);
+    renderer.setSize(cw, ch, false);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.005, 15);
+    camera = new THREE.PerspectiveCamera(34, cw / ch, 0.005, 15);
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0xd6dde4, 1.7);
     scene.add(hemi);
@@ -771,6 +814,11 @@
 
     bindPointerControls(canvas);
     window.addEventListener("resize", onResize);
+    if (window.ResizeObserver && box) {
+      new ResizeObserver(() => onResize()).observe(box);
+    }
+    window.resetTwinView = resetView;
+    window.resizeTwinView = onResize;
     updateCamera();
     return true;
   }
@@ -789,8 +837,10 @@
 
   function onResize() {
     if (!renderer || !camera) return;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const canvas = $("twin-canvas");
+    const box = canvas && canvas.parentElement;
+    const w = Math.max(120, (box && box.clientWidth) || window.innerWidth);
+    const h = Math.max(120, (box && box.clientHeight) || window.innerHeight);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));

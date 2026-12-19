@@ -894,34 +894,7 @@ class HandTracker:
                     cv2.arrowedLine(canvas, (wx, wy), (ex, ey), color, 2, cv2.LINE_AA, tipLength=0.22)
                     cv2.putText(canvas, label, (ex + 3, ey - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
 
-        # Header status lines.
-        y = 46 if simulated else 24
-        for line in status_lines:
-            cv2.putText(canvas, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(canvas, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 245, 245), 1, cv2.LINE_AA)
-            y += 20
-
-        # Wrist pitch/roll/yaw + occlusion readout.
-        if wrist_frame is not None and wrist_frame.valid:
-            wrist_text = (
-                f"Wrist P:{wrist_frame.pitch_deg:+5.1f} R:{wrist_frame.roll_deg:+5.1f} "
-                f"Y:{wrist_frame.yaw_deg:+5.1f} deg  scale:{wrist_frame.palm_scale:.3f}"
-            )
-            if wrist_frame.occluded:
-                wrist_text += f"  [HOLD: {wrist_frame.reason}]"
-            w_color = (70, 170, 255) if wrist_frame.occluded else (220, 255, 220)
-            cv2.putText(canvas, wrist_text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(canvas, wrist_text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, w_color, 1, cv2.LINE_AA)
-
-        # Per-finger raw flexion bars (human hand order).
-        if flexions is not None:
-            base_y = h - 18
-            for i, name in enumerate(FINGER_NAMES):
-                x0 = 12 + i * 112
-                cv2.putText(canvas, f"{name}:{float(flexions[i]):.2f}", (x0, base_y - 8),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (240, 240, 240), 1, cv2.LINE_AA)
-                cv2.rectangle(canvas, (x0, base_y), (x0 + 96, base_y + 6), (70, 70, 70), -1)
-                fill = int(96 * float(np.clip(flexions[i], 0.0, 1.0)))
-                cv2.rectangle(canvas, (x0, base_y), (x0 + fill, base_y + 6),
-                              FINGER_COLORS[name], -1)
+        # Keep the camera frame clean: only tracking visuals are drawn on the video.
+        # Status, wrist readout, and flexion bars are rendered in an external side panel by main.py.
+        _ = (status_lines, wrist_frame, flexions)
         return canvas

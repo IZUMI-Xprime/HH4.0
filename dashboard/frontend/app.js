@@ -55,13 +55,24 @@
     cameraViewVisible: false,
     cameraPollTimer: null,
     cameraInFlight: false,
-    activeDrawerTab: "gestures",
+    activeDrawerTab: "camera",
     selectedGrip: "normal",
     lastBannerSignature: "",
     eventCount: 0,
     lastMode: null,
     fingerSelectMode: "auto",
     manualSelection: [true, true, true, true, true],
+    ledRing: {
+      count: 16,
+      gpio: 23,
+      enabled: true,
+      pattern: "status",
+      r: 0,
+      g: 170,
+      b: 255,
+      brightness: 80,
+    },
+    ledNodes: [],
   };
 
   /* ---------------------------------------------------------------------
@@ -429,22 +440,16 @@
     if (state.lastMode !== mode) {
       state.lastMode = mode;
       $$("#mode-selector button").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
-      syncCameraViewVisibility();
       if (mode === "CAMERA") {
         setDrawerTab("camera");
-      } else {
-        stopCameraPolling();
-        renderCameraStandby(mode);
-        if (state.activeDrawerTab === "camera") {
-          setDrawerTab("gestures");
-        }
+      } else if (mode === "CALIBRATION") {
+        setDrawerTab("calibration");
+      } else if (mode === "GESTURE") {
+        setDrawerTab("gestures");
       }
+      syncCameraViewVisibility();
     } else {
       syncCameraViewVisibility();
-      if (mode !== "CAMERA" && state.cameraPollTimer) {
-        stopCameraPolling();
-        renderCameraStandby(mode);
-      }
     }
 
     const estopBtn = $("#btn-estop");
@@ -517,6 +522,22 @@
       btn.classList.toggle("active", Boolean(t.gesture_playing && t.active_gesture === btn.dataset.gesture));
     });
 
+    if (t.led_ring && typeof t.led_ring === "object") {
+      state.ledRing = { ...state.ledRing, ...t.led_ring };
+      renderLedRingUI(state.ledRing);
+    }
+
+    const colBtn = $("#btn-collision-toggle");
+    if (colBtn) {
+      const colOn = Boolean(t.collision_avoidance_enabled);
+      colBtn.textContent = colOn ? "ON" : "OFF";
+      colBtn.classList.toggle("btn-primary", colOn);
+      colBtn.disabled = !state.sim;
+      colBtn.title = state.sim
+        ? "Toggle optional finger collision avoidance (simulator)"
+        : "Collision guard is simulator-only (optional)";
+    }
+
     const safeSelect = $("#select-safe-behavior");
     if (safeSelect && document.activeElement !== safeSelect) {
       safeSelect.value = t.camera_loss_behavior === "stop" ? "stop" : "hold";
@@ -534,8 +555,8 @@
         <div class="fc-name" data-role="name">—</div>
         <div class="fc-sub">
           <span class="badge" data-role="state">OFFLINE</span>
-          <span class="badge" data-role="cal">UNCALIBRATED</span>
-          <span class="badge sim" data-role="sim">SIMULATED</span>
+          <span class="badge" data-role="cal">UNCAL</span>
+          <span class="badge sim" data-role="sim">SIM</span>
         </div>
       </div>
       <label class="switch" title="Enable or disable this finger">
@@ -544,85 +565,68 @@
       </label>
     </div>
     <div class="fc-body">
-      <div class="pos-readout">
-        <div class="pos-box target"><span class="k">CMD</span><span class="v" data-role="target">—</span></div>
-        <div class="pos-box ref"><span class="k">EST (OPEN-LOOP)</span><span class="v" data-role="ref">—</span></div>
-        <div class="pos-box"><span class="k">LIMITS</span><span class="v limits-val" data-role="limits">—</span></div>
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label-row"><span class="limits">CMD POSITION (°)</span><span class="limits" data-role="slider-limits"></span></div>
-        <input class="pos-slider" data-role="slider" type="range" min="0" max="180" step="0.5" value="0" aria-label="Position target">
-      </div>
-      <div class="set-row">
-        <input class="num-input" data-role="num" type="number" step="0.5" inputmode="decimal" aria-label="Numeric target angle">
-        <button class="btn btn-primary" data-role="set" type="button">Set target</button>
-      </div>
-
-      <div class="btn-row">
-        <button class="btn btn-open" data-role="open" type="button">Open</button>
-        <button class="btn btn-close" data-role="close" type="button">Close</button>
-        <button class="btn" data-role="stop" type="button">Stop</button>
-        <button class="btn" data-role="relax" type="button">Relax</button>
-      </div>
-
-      <div class="jog-block">
-        <div class="jog-title-row">
-          <span class="jog-title">JOG · HOLD FOR CONTINUOUS</span>
-          <div class="jog-options">
-            <select data-role="jog-inc" title="Jog increment (degrees)" aria-label="Jog increment">
-              <option value="0.5">0.5°</option>
-              <option value="1" selected>1°</option>
-              <option value="2">2°</option>
-              <option value="5">5°</option>
-              <option value="10">10°</option>
-            </select>
-            <select data-role="jog-speed" title="Commanded speed for jogging (deg/s)" aria-label="Jog speed">
-              <option value="20">20°/s</option>
-              <option value="40">40°/s</option>
-              <option value="60" selected>60°/s</option>
-              <option value="80">80°/s</option>
-              <option value="100">100°/s</option>
-              <option value="120">120°/s</option>
-            </select>
+      <div class="fc-row-telemetry">
+        <div class="fc-tel-left">
+          <div class="pos-readout">
+            <div class="pos-box target"><span class="k">CMD</span><span class="v" data-role="target">—</span></div>
+            <div class="pos-box ref"><span class="k">EST</span><span class="v" data-role="ref">—</span></div>
+            <div class="pos-box"><span class="k">LIM</span><span class="v limits-val" data-role="limits">—</span></div>
           </div>
-        </div>
-        <div class="jog-controls">
-          <button class="btn jog-btn" data-role="jog-minus" type="button">− <small>CCW</small></button>
-          <span class="jog-inc-label" data-role="inc-label">1°</span>
-          <button class="btn jog-btn" data-role="jog-plus" type="button">+ <small>CW</small></button>
-        </div>
-        <div class="slider-label-row" style="margin-top:5px"><span class="limits">SPEED LIMIT</span><span class="limits"><span data-role="speed-limit">—</span> °/s</span></div>
-      </div>
-
-      <div class="current-block">
-        <div class="current-top">
-          <div class="current-main" data-role="current">0.000<small>A</small></div>
-          <div class="current-side">lim <b data-role="limit-a">—</b> A · pk <b data-role="peak">—</b> A<br>base <b data-role="base">—</b> A · Δ <b data-role="dev">—</b> A</div>
-        </div>
-        <div class="load-meter"><span class="load-label">LOAD EST</span><div class="meter"><span class="fill" data-role="load-fill"></span></div><span class="load-label" data-role="load-pct">0%</span></div>
-        <div class="contact-row">
-          <span class="contact-pill" data-role="contact"><i class="led"></i>CONTACT</span>
-          <span class="contact-pill limit" data-role="limit-pill"><i class="led"></i>SW HIGH</span>
-          <span class="contact-pill fault" data-role="fault-pill"><i class="led"></i>FAULT</span>
-          <span class="contact-pill" data-role="warn-pill"><i class="led"></i>OC WARN</span>
-          <span class="contact-pill cal" data-role="cal-pill"><i class="led"></i>CAL</span>
-        </div>
-      </div>
-
-      <div class="graph-wrap">
-        <div class="graph-head">
-          <span>CURRENT (A) · EST TRACE</span>
-          <span class="legend"><span class="cur"><i></i>A</span><span class="ref"><i></i>EST</span><span class="lim"><i></i>OC LIM</span></span>
+          <div class="current-inline">
+            <span class="current-main" data-role="current">0.000<small>A</small></span>
+            <span class="current-side">lim <b data-role="limit-a">—</b> · pk <b data-role="peak">—</b> · b <b data-role="base">—</b> · Δ <b data-role="dev">—</b> · <b data-role="load-pct">0%</b></span>
+            <span class="hidden"><span data-role="load-fill"></span><span data-role="slider-limits"></span><span data-role="speed-limit"></span><span data-role="health"></span><span data-role="profile"></span><span data-role="gripmode"></span></span>
+          </div>
         </div>
         <canvas class="spark" data-role="canvas"></canvas>
       </div>
+
+      <div class="fc-row-move">
+        <input class="pos-slider" data-role="slider" type="range" min="140" max="180" step="0.5" value="180" aria-label="Position target">
+        <input class="num-input" data-role="num" type="number" step="0.5" inputmode="decimal" aria-label="Numeric target angle">
+        <button class="btn btn-primary" data-role="set" type="button">Set</button>
+      </div>
+
+      <div class="btn-row btn-row-card">
+        <button class="btn btn-open" data-role="open" type="button" title="Move to calibrated OPEN angle">Open</button>
+        <button class="btn btn-close" data-role="close" type="button" title="Move to calibrated CLOSED angle">Close</button>
+        <button class="btn" data-role="stop" type="button" title="Stop motion">Stop</button>
+        <button class="btn" data-role="relax" type="button" title="Relax PWM output">Relax</button>
+      </div>
+
+      <div class="fc-row-jog">
+        <div class="jog-inline">
+          <button class="btn jog-btn" data-role="jog-minus" type="button" title="Hold to jog CCW">−</button>
+          <span class="jog-inc-label" data-role="inc-label">1°</span>
+          <button class="btn jog-btn" data-role="jog-plus" type="button" title="Hold to jog CW">+</button>
+          <select data-role="jog-inc" title="Jog step (deg)" aria-label="Jog increment">
+            <option value="0.5">0.5°</option>
+            <option value="1" selected>1°</option>
+            <option value="2">2°</option>
+            <option value="5">5°</option>
+            <option value="10">10°</option>
+          </select>
+          <select data-role="jog-speed" title="Jog speed (deg/s)" aria-label="Jog speed">
+            <option value="20">20°/s</option>
+            <option value="40">40°/s</option>
+            <option value="60" selected>60°/s</option>
+            <option value="80">80°/s</option>
+            <option value="100">100°/s</option>
+            <option value="120">120°/s</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="contact-row">
+        <span class="contact-pill" data-role="contact"><i class="led"></i>CNT</span>
+        <span class="contact-pill limit" data-role="limit-pill"><i class="led"></i>SW</span>
+        <span class="contact-pill fault" data-role="fault-pill"><i class="led"></i>FLT</span>
+        <span class="contact-pill" data-role="warn-pill"><i class="led"></i>WRN</span>
+        <span class="contact-pill cal" data-role="cal-pill"><i class="led"></i>CAL</span>
+      </div>
     </div>
     <div class="fc-error" data-role="error"></div>
-    <div class="fc-foot">
-      <div class="health" data-role="health"></div>
-      <div><span data-role="profile">—</span> · <span data-role="gripmode">normal grip</span></div>
-    </div>
+    <div class="fc-foot"></div>
   `;
 
   function buildFingerCards(fingers) {
@@ -861,15 +865,18 @@
     const commanded = Number(f.commanded_position ?? target);
     refs.target.innerHTML = `${fmt(target, 1)}<small>°</small>`;
     refs.ref.innerHTML = `${fmt(commanded, 1)}<small>°</small>`;
+    const calRange = t.mode === "CALIBRATION";
+    const ctrlMin = calRange ? 0 : min;
+    const ctrlMax = calRange ? 180 : max;
     refs.limits.textContent = `${fmt(min, 0)}–${fmt(max, 0)}°`;
-    refs["slider-limits"].textContent = `${fmt(min, 1)} … ${fmt(max, 1)}°`;
+    refs["slider-limits"].textContent = `${fmt(ctrlMin, 1)} … ${fmt(ctrlMax, 1)}°`;
 
-    refs.slider.min = String(min);
-    refs.slider.max = String(max);
-    refs.num.min = String(min);
-    refs.num.max = String(max);
+    refs.slider.min = String(ctrlMin);
+    refs.slider.max = String(ctrlMax);
+    refs.num.min = String(ctrlMin);
+    refs.num.max = String(ctrlMax);
     if (!cs.dragging) {
-      const shown = clamp(target, min, max);
+      const shown = clamp(target, ctrlMin, ctrlMax);
       refs.slider.value = String(shown);
       if (document.activeElement !== refs.num) refs.num.value = shown.toFixed(1);
     }
@@ -1315,7 +1322,7 @@
           }
         }
         if (ok && mode === "DIGITAL_TWIN") {
-          toast("DIGITAL TWIN MODE", "Twin mode is read-only for motion. Open /twin/ to view the 3D hand.", "info", 5000);
+          toast("DIGITAL TWIN MODE", "Live 3D View is active on the bottom right (read-only for motion).", "info", 4000);
         }
       });
     });
@@ -1414,20 +1421,30 @@
       });
     });
 
-    $("#btn-calibration").addEventListener("click", () => {
+    const calBtn = $("#btn-calibration");
+    if (calBtn) calBtn.addEventListener("click", () => {
       showCalibrationPanel(!state.calibrationVisible);
     });
-    const camViewBtn = $("#btn-camera-view");
-    if (camViewBtn) {
-      camViewBtn.addEventListener("click", () => {
-        setDrawerTab(state.cameraViewVisible ? "gestures" : "camera");
+    const resetBtn = $("#btn-twin-reset");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        if (typeof window.resetTwinView === "function") window.resetTwinView();
       });
     }
-    $("#btn-close-calibration").addEventListener("click", () => {
-      showCalibrationPanel(false);
-    });
+    bindSharedEndpointControls();
 
     $("#btn-save-pose").addEventListener("click", savePoseFromUI);
+    bindLedControls();
+    const colBtn = $("#btn-collision-toggle");
+    if (colBtn) {
+      colBtn.addEventListener("click", async () => {
+        const cur = Boolean(state.telemetry && state.telemetry.collision_avoidance_enabled);
+        const res = await sendCommand({ command: "SET_COLLISION_AVOIDANCE", enabled: !cur, source: "manual" });
+        if (res && res.ok) {
+          addEventLine(`collision avoidance -> ${!cur ? "ON" : "OFF"}`, "ok");
+        }
+      });
+    }
     $("#pose-name").addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -1835,25 +1852,75 @@
     });
   }
 
+  function bindSharedEndpointControls() {
+    const applyAll = $("#btn-ep-apply-all");
+    if (applyAll) {
+      applyAll.addEventListener("click", async () => {
+        if (!(await ensureMode("CALIBRATION"))) return;
+        const lo = Number($("#ep-min").value);
+        const hi = Number($("#ep-max").value);
+        const op = Number($("#ep-open").value);
+        const cl = Number($("#ep-closed").value);
+        if (![lo, hi, op, cl].every(Number.isFinite)) {
+          toast("INVALID ENDPOINTS", "Min, Max, Open, and Closed must be numbers.", "error");
+          return;
+        }
+        const res = await sendCommand({
+          command: "CALIBRATE",
+          action: "set_endpoints",
+          finger: 0,
+          min: lo,
+          max: hi,
+          open: op,
+          closed: cl,
+          source: "manual",
+        });
+        if (res && res.ok) {
+          addEventLine(`All 5 endpoints saved to NVS: [${lo}, ${hi}] open=${op} closed=${cl}`, "ok");
+          toast("SAVED TO NVS", `All 5 servos set to [${lo}°, ${hi}°] (Open ${op}°, Closed ${cl}°).`, "ok");
+        }
+      });
+    }
+    const zeroAll = $("#btn-ep-zero-all");
+    if (zeroAll) {
+      zeroAll.addEventListener("click", async () => {
+        if (!(await ensureMode("CALIBRATION"))) return;
+        const res = await sendCommand({
+          command: "CALIBRATE",
+          action: "set_current_baseline",
+          finger: 0,
+          source: "manual",
+        });
+        if (res && res.ok) {
+          addEventLine("Zeroed idle current baselines on all available fingers", "ok");
+          toast("BASELINES ZEROED", "Captured idle current baseline on available fingers.", "ok");
+        }
+      });
+    }
+  }
+
   function syncCameraViewVisibility() {
-    const inCam = isCameraMode();
-    const camViewBtn = $("#btn-camera-view");
-    const camTabBtn = $("#tab-btn-camera");
-    const camPane = $("#drawer-panel-camera");
-    if (camViewBtn) camViewBtn.classList.toggle("hidden", !inCam);
-    if (camTabBtn) camTabBtn.classList.toggle("hidden", !inCam);
-    if (camPane) camPane.classList.toggle("hidden", !inCam);
-    const expanded = inCam && state.activeDrawerTab === "camera";
-    const wb = $(".workbench");
-    if (wb) wb.classList.toggle("camera-expanded", expanded);
-    const drawer = $(".bottom-drawer");
-    if (drawer) drawer.classList.toggle("camera-active", expanded);
+    const shouldPoll = state.activeDrawerTab === "camera" && isCameraMode();
+    if (shouldPoll) {
+      state.cameraStandbyKey = "";
+      if (!state.cameraViewVisible) {
+        state.cameraViewVisible = true;
+        startCameraPolling();
+      }
+    } else {
+      const mode = (state.telemetry && state.telemetry.mode) || "SAFE";
+      if (state.cameraViewVisible) {
+        state.cameraViewVisible = false;
+        stopCameraPolling();
+      }
+      if (state.cameraStandbyKey !== mode) {
+        state.cameraStandbyKey = mode;
+        renderCameraStandby(mode);
+      }
+    }
   }
 
   function setDrawerTab(tabName) {
-    if (tabName === "camera" && !isCameraMode()) {
-      tabName = "gestures";
-    }
     state.activeDrawerTab = tabName;
     $$("[data-drawer-tab]").forEach((btn) => {
       const active = btn.dataset.drawerTab === tabName;
@@ -1864,19 +1931,12 @@
       pane.classList.toggle("active", pane.dataset.drawerPanel === tabName);
     });
     state.calibrationVisible = tabName === "calibration";
-    state.cameraViewVisible = tabName === "camera" && isCameraMode();
     syncCameraViewVisibility();
-    const calBtn = $("#btn-calibration");
-    if (calBtn) calBtn.textContent = state.calibrationVisible ? "Hide calibration" : "Calibration";
-    const camBtn = $("#btn-camera-view");
-    if (camBtn) camBtn.textContent = state.cameraViewVisible ? "Compact Camera" : "Camera View";
-    if (state.cameraViewVisible) startCameraPolling();
-    else {
-      stopCameraPolling();
-      renderCameraStandby();
-    }
     if (window.requestAnimationFrame) {
-      window.requestAnimationFrame(() => state.cards.forEach((c) => drawFingerGraph(c)));
+      window.requestAnimationFrame(() => {
+        state.cards.forEach((c) => drawFingerGraph(c));
+        if (typeof window.resizeTwinView === "function") window.resizeTwinView();
+      });
     }
   }
 
@@ -1918,44 +1978,61 @@
       row.innerHTML = `
         <div class="cal-row-head">
           <span class="cal-row-name">S${id} · ${escapeHtml(f.name || FINGER_LABELS[id - 1] || "Finger")}</span>
-          <span class="cal-row-status" data-role="cal-status">loading…</span>
+          <span class="cal-row-status" data-role="cal-status">—</span>
         </div>
-        <div class="cal-buttons">
-          <button class="btn btn-open" type="button" data-cal="set_open" title="Capture the current trajectory reference as the OPEN position">Set open here</button>
-          <button class="btn btn-close" type="button" data-cal="set_closed" title="Capture the current trajectory reference as the CLOSED position">Set closed here</button>
-          <button class="btn" type="button" data-cal="set_current_baseline" title="Record present filtered current as the idle baseline (finger must be still)">Baseline</button>
+        <div class="cal-jog-row">
+          <button class="btn" type="button" data-cal-jog="-5" title="Jog S${id} by -5°">-5°</button>
+          <button class="btn" type="button" data-cal-jog="-1" title="Jog S${id} by -1°">-1°</button>
+          <button class="btn" type="button" data-cal-jog="1" title="Jog S${id} by +1°">+1°</button>
+          <button class="btn" type="button" data-cal-jog="5" title="Jog S${id} by +5°">+5°</button>
         </div>
-        <div class="cal-limits">
-          <input class="num-input" type="number" step="0.5" data-role="cal-min" value="${min.toFixed(1)}" aria-label="Minimum safe angle">
-          <input class="num-input" type="number" step="0.5" data-role="cal-max" value="${max.toFixed(1)}" aria-label="Maximum safe angle">
-          <button class="btn" type="button" data-cal="set_limits">Apply limits</button>
+        <div class="cal-cap-row">
+          <button class="btn btn-open" type="button" data-cal="set_open" title="Capture current angle as OPEN (and copy to shared box)">Grab O</button>
+          <button class="btn btn-close" type="button" data-cal="set_closed" title="Capture current angle as CLOSED (and copy to shared box)">Grab C</button>
+          <button class="btn" type="button" data-cal="set_endpoints" title="Save shared Min/Max/Open/Closed to S${id} in NVS">Save</button>
+          <button class="btn" type="button" data-cal="set_current_baseline" title="Zero current baseline for S${id}">Base</button>
         </div>
       `;
       container.appendChild(row);
       const refs = {};
       $$("[data-role]", row).forEach((el) => { refs[el.dataset.role] = el; });
       refs.buttons = $$("[data-cal]", row);
+      refs.jogButtons = $$("[data-cal-jog]", row);
       state.calibrationRows.set(id, { row, refs, lastFocus: null });
+      for (const jbtn of refs.jogButtons) {
+        jbtn.addEventListener("click", async () => {
+          const delta = Number(jbtn.dataset.calJog);
+          if (!(await ensureMode("CALIBRATION"))) return;
+          const tf = state.telemetry && Array.isArray(state.telemetry.fingers)
+            ? state.telemetry.fingers.find((x) => Number(x.id) === id) : null;
+          if (tf && (!tf.enabled || tf.relaxed)) {
+            await sendCommand({ command: "ENABLE", finger: id, source: "manual" }, { silent: true });
+          }
+          await sendCommand({ command: "JOG", finger: id, delta, source: "manual" });
+        });
+      }
       for (const btn of refs.buttons) {
         btn.addEventListener("click", async () => {
           if (!(await ensureMode("CALIBRATION"))) return;
           const action = btn.dataset.cal;
           const message = { command: "CALIBRATE", action, finger: id, source: "manual" };
-          if (action === "set_limits") {
-            const lo = Number(refs["cal-min"].value);
-            const hi = Number(refs["cal-max"].value);
-            if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-              toast("INVALID LIMITS", "Minimum and maximum must be finite numbers.", "error");
-              return;
-            }
-            message.min = lo;
-            message.max = hi;
+          if (action === "set_endpoints") {
+            message.min = Number($("#ep-min").value);
+            message.max = Number($("#ep-max").value);
+            message.open = Number($("#ep-open").value);
+            message.closed = Number($("#ep-closed").value);
           }
           const res = await sendCommand(message);
           if (res && res.ok) {
+            if (action === "set_open" && res.value != null && $("#ep-open")) {
+              $("#ep-open").value = Number(res.value).toFixed(1);
+            }
+            if (action === "set_closed" && res.value != null && $("#ep-closed")) {
+              $("#ep-closed").value = Number(res.value).toFixed(1);
+            }
             const label = btn.textContent.trim();
             addEventLine(`S${id} calibration: ${label}`, "ok");
-            toast("CALIBRATION UPDATED", `S${id}: ${label} accepted.`, "ok");
+            toast("CALIBRATION SAVED", `S${id}: ${label} accepted.`, "ok");
           }
         });
       }
@@ -1964,16 +2041,247 @@
 
   function updateCalibrationRows(t) {
     if (!t || !Array.isArray(t.fingers)) return;
+    // Sync shared endpoint inputs from finger 1 when user isn't editing them.
+    const f0 = t.fingers[0];
+    if (f0) {
+      const pairs = [["#ep-min", f0.min_angle], ["#ep-max", f0.max_angle], ["#ep-open", f0.open_angle], ["#ep-closed", f0.closed_angle]];
+      for (const [sel, val] of pairs) {
+        const el = $(sel);
+        if (el && document.activeElement !== el && Number.isFinite(Number(val))) {
+          el.value = Number(val).toFixed(1);
+        }
+      }
+    }
     for (const f of t.fingers) {
       const row = state.calibrationRows.get(Number(f.id));
       if (!row) continue;
-      row.row.classList.toggle("hidden", f.available === false);
+      // Keep ALL 5 servo endpoint finders always visible for manual testing.
+      row.row.classList.remove("hidden");
       const calibrated = Boolean(f.calibrated);
       const status = row.refs["cal-status"];
-      status.textContent = `${calibrated ? "CALIBRATED" : "UNCALIBRATED"} · open ${fmt(f.open_angle, 1)}° / closed ${fmt(f.closed_angle, 1)}°`;
+      status.textContent = `${fmt(f.commanded_position, 1)}° · O:${fmt(f.open_angle, 0)} C:${fmt(f.closed_angle, 0)}`;
       status.className = `cal-row-status ${calibrated ? "ok" : ""}`;
-      if (document.activeElement !== row.refs["cal-min"]) row.refs["cal-min"].value = fmt(f.min_angle, 1);
-      if (document.activeElement !== row.refs["cal-max"]) row.refs["cal-max"].value = fmt(f.max_angle, 1);
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+   * 16-LED addressable WS2812B ring controls (GPIO23 / MI)
+   * ------------------------------------------------------------------- */
+  function rgbToHex(r, g, b) {
+    const hex = (n) => Math.max(0, Math.min(255, Math.round(Number(n) || 0))).toString(16).padStart(2, "0");
+    return `#${hex(r)}${hex(g)}${hex(b)}`;
+  }
+
+  function hexToRgb(hx) {
+    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hx || ""));
+    if (!m) return { r: 0, g: 170, b: 255 };
+    return { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) };
+  }
+
+  function hsvColor(h) {
+    const hue = ((h % 256) + 256) % 256;
+    const region = Math.floor(hue / 43);
+    const rem = (hue - region * 43) * 6;
+    const q = 255 - rem;
+    if (region === 0) return [255, rem, 0];
+    if (region === 1) return [q, 255, 0];
+    if (region === 2) return [0, 255, rem];
+    if (region === 3) return [0, q, 255];
+    if (region === 4) return [rem, 0, 255];
+    return [255, 0, q];
+  }
+
+  // 0-based LED index -> gripper index (0..4) or -1 for spacer (reversed order)
+  // G1: LED 14,15 | G2: LED 10,11,12 | G3: LED 7,8,9 | G4: LED 4,5 | G5: LED 2,3
+  const LED_GRIPPER_MAP = [-1, 4, 4, 3, 3, -1, 2, 2, 2, 1, 1, 1, -1, 0, 0, -1];
+  const LED_GRIPPER_NAMES = ["G1 Thumb", "G2 Index", "G3 Middle", "G4 Ring", "G5 Little"];
+
+  function buildLedRingPreview() {
+    const host = $("#led-ring-preview");
+    if (!host) return;
+    host.innerHTML = "";
+    state.ledNodes = [];
+    const count = 16;
+    const cx = 41;
+    const cy = 41;
+    const radius = 33;
+    for (let i = 0; i < count; i += 1) {
+      const ang = (i / count) * Math.PI * 2 - Math.PI / 2;
+      const node = document.createElement("span");
+      node.className = "led-node";
+      const gIdx = LED_GRIPPER_MAP[i];
+      node.title = gIdx >= 0 ? `LED ${i + 1} · ${LED_GRIPPER_NAMES[gIdx]}` : `LED ${i + 1} · Spacer`;
+      node.style.left = `${(cx + Math.cos(ang) * radius).toFixed(1)}px`;
+      node.style.top = `${(cy + Math.sin(ang) * radius).toFixed(1)}px`;
+      host.appendChild(node);
+      state.ledNodes.push(node);
+    }
+  }
+
+  function renderLedRingUI(ring) {
+    const cfg = ring || state.ledRing;
+    const on = Boolean(cfg.enabled) && cfg.pattern !== "off" && Number(cfg.brightness) > 0;
+    const hex = rgbToHex(cfg.r, cfg.g, cfg.b);
+    const pct = Math.round((Math.max(0, Math.min(255, Number(cfg.brightness) || 0)) / 255) * 100);
+
+    const toggleBtn = $("#btn-led-toggle");
+    const toggleDot = $("#led-toggle-dot");
+    const toggleLabel = $("#led-toggle-label");
+    if (toggleBtn) toggleBtn.classList.toggle("is-on", on);
+    if (toggleLabel) toggleLabel.textContent = on ? (cfg.pattern === "rainbow" ? "RAINBOW" : "ON") : "OFF";
+    if (toggleDot) {
+      if (!on) {
+        toggleDot.style.background = "#cbd5e1";
+        toggleDot.style.boxShadow = "none";
+      } else if (cfg.pattern === "rainbow") {
+        toggleDot.style.background = "conic-gradient(#ef4444,#f59e0b,#22c55e,#06b6d4,#6366f1,#ef4444)";
+        toggleDot.style.boxShadow = "0 0 6px rgba(14,165,233,0.65)";
+      } else {
+        toggleDot.style.background = hex;
+        toggleDot.style.boxShadow = `0 0 6px ${hex}`;
+      }
+    }
+
+    const powerBtn = $("#btn-led-power");
+    if (powerBtn) powerBtn.textContent = on ? "Turn OFF" : "Turn ON";
+    $$("#led-pattern-segmented button").forEach((b) => {
+      const want = on ? cfg.pattern : "off";
+      b.classList.toggle("active", b.dataset.ledPattern === want);
+    });
+    const picker = $("#led-color-picker");
+    if (picker && document.activeElement !== picker) picker.value = hex;
+    const slider = $("#led-brightness");
+    if (slider && document.activeElement !== slider) slider.value = String(Math.round(Number(cfg.brightness) || 0));
+    const brVal = $("#led-brightness-val");
+    if (brVal) brVal.textContent = `${pct}%`;
+
+    state.ledNodes.forEach((node, i) => {
+      if (!on) {
+        node.style.background = "#334155";
+        node.style.boxShadow = "0 0 0 1px rgba(255,255,255,0.08)";
+        return;
+      }
+      let col = hex;
+      if (cfg.pattern === "rainbow") {
+        const [rr, gg, bb] = hsvColor((i * 256) / 16);
+        col = rgbToHex(rr, gg, bb);
+      } else if (cfg.pattern === "chase" && i > 4) {
+        node.style.background = "#1e293b";
+        node.style.boxShadow = "none";
+        return;
+      } else if (cfg.pattern === "status") {
+        const gIdx = LED_GRIPPER_MAP[i];
+        if (gIdx < 0) {
+          node.style.background = "#1e293b";
+          node.style.boxShadow = "none";
+          return;
+        }
+        const f = state.telemetry && Array.isArray(state.telemetry.fingers) ? state.telemetry.fingers[gIdx] : null;
+        if (state.estop) {
+          col = "#ef4444";
+        } else if (!f || f.available === false) {
+          node.style.background = "#1e293b";
+          node.style.boxShadow = "none";
+          return;
+        } else if (f.fault) {
+          col = "#ef4444";
+        } else if (f.overcurrent_warning) {
+          col = "#facc15";
+        } else if (f.contact_detected) {
+          col = "#f97316";
+        } else if (f.enabled && !f.relaxed && f.moving) {
+          col = "#00aaff";
+        } else if (f.enabled && !f.relaxed) {
+          col = "#22c55e";
+        } else {
+          col = "#2563eb";
+        }
+      }
+      node.style.background = col;
+      node.style.boxShadow = `0 0 6px ${col}`;
+    });
+  }
+
+  async function sendLedUpdate(patch) {
+    const next = { ...state.ledRing, ...patch };
+    state.ledRing = next;
+    renderLedRingUI(next);
+    const res = await sendCommand({
+      command: "SET_LED",
+      source: "manual",
+      enabled: Boolean(next.enabled),
+      pattern: String(next.pattern || "solid"),
+      r: Math.max(0, Math.min(255, Math.round(Number(next.r) || 0))),
+      g: Math.max(0, Math.min(255, Math.round(Number(next.g) || 0))),
+      b: Math.max(0, Math.min(255, Math.round(Number(next.b) || 0))),
+      brightness: Math.max(0, Math.min(255, Math.round(Number(next.brightness) || 0))),
+    });
+    if (res && res.ok) {
+      addEventLine(`LED ring -> ${next.enabled ? `${next.pattern} ${rgbToHex(next.r, next.g, next.b)} ${Math.round((next.brightness / 255) * 100)}%` : "OFF"}`, "ok");
+    }
+  }
+
+  function bindLedControls() {
+    const toggleBtn = $("#btn-led-toggle");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        const currentlyOn = Boolean(state.ledRing.enabled) && state.ledRing.pattern !== "off";
+        const pat = !currentlyOn && state.ledRing.pattern === "off" ? "solid" : state.ledRing.pattern;
+        sendLedUpdate({ enabled: !currentlyOn, pattern: pat });
+      });
+    }
+    const openBtn = $("#btn-led-open");
+    if (openBtn) {
+      openBtn.addEventListener("click", () => setDrawerTab("led"));
+    }
+    const powerBtn = $("#btn-led-power");
+    if (powerBtn) {
+      powerBtn.addEventListener("click", () => {
+        const currentlyOn = Boolean(state.ledRing.enabled) && state.ledRing.pattern !== "off";
+        const pat = !currentlyOn && state.ledRing.pattern === "off" ? "solid" : state.ledRing.pattern;
+        sendLedUpdate({ enabled: !currentlyOn, pattern: pat });
+      });
+    }
+    $$("#led-pattern-segmented button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pat = btn.dataset.ledPattern;
+        sendLedUpdate({ pattern: pat, enabled: pat !== "off" });
+      });
+    });
+    const picker = $("#led-color-picker");
+    if (picker) {
+      picker.addEventListener("change", () => {
+        const { r, g, b } = hexToRgb(picker.value);
+        const pat = state.ledRing.pattern === "off" || state.ledRing.pattern === "rainbow" || state.ledRing.pattern === "status"
+          ? "solid" : state.ledRing.pattern;
+        sendLedUpdate({ r, g, b, enabled: true, pattern: pat });
+      });
+    }
+    $$("#led-swatches .led-swatch").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const { r, g, b } = hexToRgb(btn.dataset.color);
+        const pat = state.ledRing.pattern === "off" || state.ledRing.pattern === "rainbow" || state.ledRing.pattern === "status"
+          ? "solid" : state.ledRing.pattern;
+        sendLedUpdate({ r, g, b, enabled: true, pattern: pat });
+      });
+    });
+    const slider = $("#led-brightness");
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const brVal = $("#led-brightness-val");
+        if (brVal) brVal.textContent = `${Math.round((Number(slider.value) / 255) * 100)}%`;
+      });
+      slider.addEventListener("change", () => {
+        sendLedUpdate({ brightness: Number(slider.value) });
+      });
+    }
+    const applyBtn = $("#btn-led-apply");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        const { r, g, b } = hexToRgb(picker ? picker.value : "#00aaff");
+        const brightness = slider ? Number(slider.value) : state.ledRing.brightness;
+        sendLedUpdate({ r, g, b, brightness, enabled: state.ledRing.pattern !== "off" });
+      });
     }
   }
 
@@ -1982,9 +2290,12 @@
    * ------------------------------------------------------------------- */
   function boot() {
     buildCameraTipCards();
+    buildLedRingPreview();
+    renderLedRingUI(state.ledRing);
     renderCameraStandby("SAFE");
     syncCameraViewVisibility();
     bindStaticControls();
+    setDrawerTab("camera");
     connect();
     addEventLine("dashboard UI ready; waiting for backend", "");
   }

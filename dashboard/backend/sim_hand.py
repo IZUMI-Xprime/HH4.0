@@ -187,10 +187,12 @@ class SimFinger:
         self.collision_avoided = False
         self.colliding_with = []
 
-    def set_target(self, angle: float) -> None:
-        self.target = _clamp(float(angle), self.min_angle, self.max_angle)
+    def set_target(self, angle: float, lo: Optional[float] = None, hi: Optional[float] = None) -> None:
+        lo_v = self.min_angle if lo is None else float(lo)
+        hi_v = self.max_angle if hi is None else float(hi)
+        self.target = _clamp(float(angle), lo_v, hi_v)
 
-    def update_motion(self, dt: float) -> None:
+    def update_motion(self, dt: float, lo: Optional[float] = None, hi: Optional[float] = None) -> None:
         if not self.enabled or self.fault or self.relaxed:
             return
         error = self.target - self.position
@@ -247,7 +249,9 @@ class SimFinger:
                 self.acceleration = 0.0
             else:
                 self.position += step
-        self.position = _clamp(self.position, self.min_angle, self.max_angle)
+        lo_v = self.min_angle if lo is None else float(lo)
+        hi_v = self.max_angle if hi is None else float(hi)
+        self.position = _clamp(self.position, lo_v, hi_v)
 
     def update_current(self, dt_s: float, now_ms: int) -> List[Tuple[str, str]]:
         """Update simulated current/contact/protection. Returns event tuples."""
@@ -377,9 +381,19 @@ class SimulatedHand:
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
         self._inputs = [False] * 5
         self.finger_select_mode = "manual"
+        self.led_ring: Dict[str, Any] = {
+            "count": 16,
+            "gpio": 23,
+            "enabled": True,
+            "pattern": "status",
+            "r": 0,
+            "g": 170,
+            "b": 255,
+            "brightness": 80,
+        }
         self._last_telemetry_ms = 0
         self._last_now_ms = 0
-        self.collision_avoidance_enabled = True
+        self.collision_avoidance_enabled = False
         self._twin_dir = Path(twin_dir) if twin_dir is not None else (REPO_ROOT / "digital_twin")
         self._collision_model: Optional[Any] = None
         self._collision_step = 0
@@ -770,11 +784,12 @@ class SimulatedHand:
             if not f.controllable:
                 return self._err(msg, command, "DISABLED", "finger is disabled or relaxed")
             pos = float(msg["position"])
-            if pos < f.min_angle or pos > f.max_angle:
+            lo, hi = (0.0, 180.0) if self.mode == "CALIBRATION" else (f.min_angle, f.max_angle)
+            if pos < lo or pos > hi:
                 return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
             if self._limit_blocks_move(f, pos):
                 return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
-            f.set_target(pos)
+            f.set_target(pos, lo, hi)
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, pos)
 
@@ -787,7 +802,8 @@ class SimulatedHand:
             for f, pos in zip(self.fingers, positions):
                 if not f.available:
                     continue
-                if float(pos) < f.min_angle or float(pos) > f.max_angle:
+                lo, hi = (0.0, 180.0) if self.mode == "CALIBRATION" else (f.min_angle, f.max_angle)
+                if float(pos) < lo or float(pos) > hi:
                     return self._err(msg, command, "OUT_OF_RANGE", "position outside calibrated limits")
             applied, code = self._apply_pose_targets([float(p) for p in positions])
             if applied == 0:
@@ -811,10 +827,11 @@ class SimulatedHand:
             delta = float(msg["delta"])
             if abs(delta) > 180.0:
                 return self._err(msg, command, "OUT_OF_RANGE", "jog delta is too large")
-            goal = _clamp(f.target + delta, f.min_angle, f.max_angle)
+            lo, hi = (0.0, 180.0) if self.mode == "CALIBRATION" else (f.min_angle, f.max_angle)
+            goal = _clamp(f.target + delta, lo, hi)
             if self._limit_blocks_move(f, goal):
                 return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
-            f.set_target(goal)
+            f.set_target(goal, lo, hi)
             self._camera_ok(source, now_ms)
             return self._ok(msg, command, goal)
 
@@ -1055,52 +1072,157 @@ class SimulatedHand:
             del self.custom_gestures[name]
             return self._ok(msg, command)
 
+        if command == "SET_LED":
+            if source not in ("manual", "system"):
+                return self._err(msg, command, "SOURCE_NOT_ALLOWED", "source may not run this command")
+            nxt = dict(self.led_ring)
+            if "enabled" in msg:
+                if not isinstance(msg["enabled"], bool):
+                    return self._err(msg, command, "INVALID_ARGUMENT", "enabled must be a boolean")
+                nxt["enabled"] = msg["enabled"]
+            elif "on" in msg:
+                if not isinstance(msg["on"], bool):
+                    return self._err(msg, command, "INVALID_ARGUMENT", "on must be a boolean")
+                nxt["enabled"] = msg["on"]
+            if "pattern" in msg:
+                pat = str(msg["pattern"]).lower()
+                if pat not in ("off", "solid", "rainbow", "chase", "pulse", "status"):
+                    return self._err(msg, command, "INVALID_ARGUMENT", "unknown LED pattern")
+                nxt["pattern"] = pat
+                if pat == "off":
+                    nxt["enabled"] = False
+            if "color" in msg:
+                hx = msg["color"]
+                if not (isinstance(hx, str) and len(hx) == 7 and hx.startswith("#")):
+                    return self._err(msg, command, "INVALID_ARGUMENT", "color must be #RRGGBB")
+                try:
+                    nxt["r"] = int(hx[1:3], 16)
+                    nxt["g"] = int(hx[3:5], 16)
+                    nxt["b"] = int(hx[5:7], 16)
+                except ValueError:
+                    return self._err(msg, command, "INVALID_ARGUMENT", "invalid hex color")
+            for key in ("r", "g", "b", "brightness"):
+                if key in msg:
+                    v = msg[key]
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= int(v) <= 255):
+                        return self._err(msg, command, "INVALID_ARGUMENT", f"{key} must be 0..255")
+                    nxt[key] = int(v)
+            if nxt["enabled"] and nxt["pattern"] == "off":
+                nxt["pattern"] = "solid"
+            self.led_ring = nxt
+            return self._ok(msg, command)
+
         return self._err(msg, command, "UNKNOWN_COMMAND", "command is not supported")
 
     # -- calibration ------------------------------------------------------
     def _handle_calibrate(self, msg: Dict[str, Any], source: str, command: str) -> Dict[str, Any]:
         action = msg.get("action")
-        finger, err = self._finger_index(msg.get("finger"))
-        if not isinstance(action, str) or err or finger is None:
-            return self._err(msg, command, "INVALID_ARGUMENT", "action (string) and finger (int) are required")
+        raw_finger = msg.get("finger")
+        if not isinstance(action, str):
+            return self._err(msg, command, "INVALID_ARGUMENT", "action (string) and finger (0..5) are required")
+        if raw_finger == 0 or raw_finger == 0.0:
+            if isinstance(raw_finger, bool):
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be 0..5")
+            indices = [0, 1, 2, 3, 4]
+            is_all = True
+        else:
+            finger, err = self._finger_index(raw_finger)
+            if err or finger is None:
+                return self._err(msg, command, "INVALID_ARGUMENT", "finger must be 0..5")
+            indices = [finger]
+            is_all = False
         if not self._allows(self.mode, source, "calibration"):
             return self._err(msg, command, "WRONG_MODE", "calibration needs CALIBRATION mode")
-        f = self.fingers[finger]
-        if not f.available:
+        if action == "set_endpoints":
+            lo = msg.get("min", msg.get("min_angle"))
+            hi = msg.get("max", msg.get("max_angle"))
+            op = msg.get("open", msg.get("open_angle"))
+            cl = msg.get("closed", msg.get("closed_angle"))
+            if not (_is_number(lo) and _is_number(hi) and _is_number(op) and _is_number(cl)):
+                return self._err(msg, command, "INVALID_ARGUMENT", "set_endpoints requires min, max, open, closed")
+            lo, hi, op, cl = float(lo), float(hi), float(op), float(cl)
+            if lo < 0.0 or hi > 180.0 or lo >= hi or op < lo or op > hi or cl < lo or cl > hi or abs(op - cl) < 1.0:
+                return self._err(msg, command, "LIMIT_VIOLATION", "endpoints out of bounds")
+            for idx in indices:
+                f = self.fingers[idx]
+                f.min_angle, f.max_angle, f.open_angle, f.closed_angle = lo, hi, op, cl
+                f.open_calibrated = True
+                f.closed_calibrated = True
+                f.calibrated = True
+                f.position = _clamp(f.position, lo, hi)
+                f.target = _clamp(f.target, lo, hi)
+                f.stop()
+            return self._ok(msg, command)
+        if not is_all and not self.fingers[indices[0]].available:
             return self._err(msg, command, "NOT_READY", "finger is not attached")
         if action in ("set_open", "set_closed"):
-            if action == "set_open":
-                f.open_angle = f.position
-                f.open_calibrated = True
-            else:
-                f.closed_angle = f.position
-                f.closed_calibrated = True
-            f.calibrated = f.open_calibrated and f.closed_calibrated
-            return self._ok(msg, command, f.position)
+            has_val = "value" in msg and msg["value"] is not None
+            if has_val and (not _is_number(msg["value"]) or not (0.0 <= float(msg["value"]) <= 180.0)):
+                return self._err(msg, command, "INVALID_ARGUMENT", "value must be 0..180")
+            applied = 0
+            last_v = 0.0
+            for idx in indices:
+                f = self.fingers[idx]
+                if is_all and not f.available:
+                    continue
+                v = float(msg["value"]) if has_val else f.position
+                if v < f.min_angle:
+                    f.min_angle = v
+                if v > f.max_angle:
+                    f.max_angle = v
+                if action == "set_open":
+                    f.open_angle = v
+                    f.open_calibrated = True
+                else:
+                    f.closed_angle = v
+                    f.closed_calibrated = True
+                f.calibrated = f.open_calibrated and f.closed_calibrated
+                last_v = v
+                applied += 1
+            if applied == 0:
+                return self._err(msg, command, "NOT_READY", "no available fingers")
+            return self._ok(msg, command, last_v)
         if action == "set_limits":
-            lo, hi = msg.get("min"), msg.get("max")
+            lo = msg.get("min", msg.get("min_angle"))
+            hi = msg.get("max", msg.get("max_angle"))
             if not _is_number(lo) or not _is_number(hi):
                 return self._err(msg, command, "INVALID_ARGUMENT", "set_limits requires numeric min and max")
             lo, hi = float(lo), float(hi)
-            if (lo >= hi or lo < 0.0 or hi > 180.0 or f.open_angle < lo or f.open_angle > hi
-                    or f.closed_angle < lo or f.closed_angle > hi or abs(f.open_angle - f.closed_angle) < 1.0):
+            if lo >= hi or lo < 0.0 or hi > 180.0:
                 return self._err(msg, command, "LIMIT_VIOLATION", "violates mechanical limits")
-            f.min_angle, f.max_angle = lo, hi
-            f.position = _clamp(f.position, lo, hi)
-            f.target = _clamp(f.target, lo, hi)
+            for idx in indices:
+                f = self.fingers[idx]
+                f.min_angle, f.max_angle = lo, hi
+                f.open_angle = _clamp(f.open_angle, lo, hi)
+                f.closed_angle = _clamp(f.closed_angle, lo, hi)
+                f.position = _clamp(f.position, lo, hi)
+                f.target = _clamp(f.target, lo, hi)
             return self._ok(msg, command)
         if action == "set_current_baseline":
-            if f.moving:
-                return self._err(msg, command, "BUSY", "finger is moving")
-            f.baseline = f.current
-            f.idle_current = f.current
-            f.movement_current = f.current
-            f.deviation = 0.0
-            f.contact = False
-            f.peak_current = f.current
-            f.baseline_calibrated = True
-            return self._ok(msg, command, f.baseline)
-        if action == "set_force_calibration":
+            applied = 0
+            last_base = 0.0
+            for idx in indices:
+                f = self.fingers[idx]
+                if is_all and not f.available:
+                    continue
+                if f.moving:
+                    if not is_all:
+                        return self._err(msg, command, "BUSY", "finger is moving")
+                    continue
+                f.baseline = f.current
+                f.idle_current = f.current
+                f.movement_current = f.current
+                f.deviation = 0.0
+                f.contact = False
+                f.peak_current = f.current
+                f.baseline_calibrated = True
+                last_base = f.baseline
+                applied += 1
+            if applied == 0:
+                return self._err(msg, command, "NOT_READY", "no available stationary fingers")
+            return self._ok(msg, command, last_base)
+        if not is_all and action == "set_force_calibration":
+            f = self.fingers[indices[0]]
             slope = msg.get("n_per_a", msg.get("slope"))
             offset = msg.get("offset_n")
             if not _is_number(slope) or not _is_number(offset) or float(slope) <= 0:
@@ -1109,7 +1231,8 @@ class SimulatedHand:
             f.force_n_per_a = float(slope)
             f.force_offset_n = float(offset)
             return self._ok(msg, command, float(slope))
-        if action == "clear_force_calibration":
+        if not is_all and action == "clear_force_calibration":
+            f = self.fingers[indices[0]]
             f.force_calibrated = False
             return self._ok(msg, command)
         return self._err(msg, command, "INVALID_ARGUMENT", "unknown calibration action")
@@ -1163,7 +1286,8 @@ class SimulatedHand:
                 f.collision_avoided = False
                 f.colliding_with = []
                 continue
-            f.update_motion(dt_s)
+            lo, hi = (0.0, 180.0) if self.mode == "CALIBRATION" else (f.min_angle, f.max_angle)
+            f.update_motion(dt_s, lo, hi)
 
         if self.collision_avoidance_enabled and self._collision_model is not None:
             cand_positions = [f.position for f in self.fingers]
@@ -1341,5 +1465,6 @@ class SimulatedHand:
             "position_feedback_available": False,
             "position_feedback_source": "none",
             "inputs": list(self._inputs),
+            "led_ring": dict(self.led_ring),
             "fingers": fingers,
         }

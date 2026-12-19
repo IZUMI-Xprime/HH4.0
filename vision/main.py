@@ -81,40 +81,194 @@ def load_robot_fingers(path: Path) -> List[RobotFingerSpec]:
     return fingers
 
 
-def draw_robot_bars(
-    frame: np.ndarray,
+def _wrap_hud_text(text: str, max_chars: int = 44) -> list[str]:
+    words = text.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        if len(cur) + 1 + len(w) <= max_chars:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def build_hud_panel(
+    height: int,
+    status_lines: Sequence[str],
+    wrist_frame: Optional[object],
+    joint_angles: Optional[dict],
+    flexions: Optional[Sequence[float]],
     fingers: Sequence[RobotFingerSpec],
     positions: Sequence[float],
     normalized: Optional[Sequence[float]],
     linked: bool,
-    top_offset: int = 0,
-) -> None:
-    """Vertical target indicator for the five robot fingers (top-right)."""
-    h, w = frame.shape[:2]
-    x_right = w - 132
-    y0 = 70 + top_offset
-    cv2.rectangle(frame, (x_right - 12, y0 - 28), (w - 8, y0 + 5 * 56 + 8), (25, 25, 25), -1)
+    guide: str,
+    tips: Optional[Sequence[Sequence[float]]] = None,
+    tip_history: Optional[Sequence[Sequence[Sequence[float]]]] = None,
+    panel_w: int = 340,
+) -> np.ndarray:
+    """Render HUD text, targets, and fingertip trajectory outside the camera feed."""
+    from hand_tracker import FINGER_COLORS
+
+    panel = np.full((height, panel_w, 3), (24, 26, 30), dtype=np.uint8)
+    cv2.line(panel, (0, 0), (0, height - 1), (62, 68, 76), 1)
+    x = 12
+    y = 18
+    bottom_limit = height - 22
+    cv2.putText(panel, "HAND TRACKING HUD", (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.46,
+                (120, 200, 255), 1, cv2.LINE_AA)
+    y += 6
+    cv2.line(panel, (x, y), (panel_w - x, y), (55, 60, 68), 1)
+    y += 14
+
+    # Status lines (wrapped so nothing clips).
+    for raw_line in status_lines:
+        for line in _wrap_hud_text(raw_line, max_chars=46):
+            if y > bottom_limit - 110:
+                break
+            cv2.putText(panel, line, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.36,
+                        (235, 238, 242), 1, cv2.LINE_AA)
+            y += 13
+        y += 1
+
+    # Wrist pose readout.
+    if wrist_frame is not None and getattr(wrist_frame, "valid", False):
+        y += 2
+        cv2.line(panel, (x, y), (panel_w - x, y), (50, 55, 62), 1)
+        y += 13
+        w_text = (
+            f"Wrist P:{wrist_frame.pitch_deg:+5.1f}  "
+            f"R:{wrist_frame.roll_deg:+5.1f}  Y:{wrist_frame.yaw_deg:+5.1f}"
+        )
+        w_col = (70, 170, 255) if wrist_frame.occluded else (180, 250, 190)
+        cv2.putText(panel, w_text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, w_col, 1, cv2.LINE_AA)
+        y += 13
+        s_text = f"Scale:{wrist_frame.palm_scale:.3f}"
+        if wrist_frame.occluded:
+            s_text += f" [HOLD: {wrist_frame.reason}]"
+        cv2.putText(panel, s_text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (190, 200, 210), 1, cv2.LINE_AA)
+        y += 5
+
+    # Per-finger joint angles + compact flexion bars.
+    if joint_angles is not None or flexions is not None:
+        y += 3
+        cv2.line(panel, (x, y), (panel_w - x, y), (50, 55, 62), 1)
+        y += 13
+        cv2.putText(panel, "FINGERS (FLEX / JOINTS)", (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.36,
+                    (170, 180, 195), 1, cv2.LINE_AA)
+        y += 12
+        for i, name in enumerate(FINGER_NAMES):
+            if y > bottom_limit - 140:
+                break
+            fcol = FINGER_COLORS.get(name, (200, 200, 200))
+            if joint_angles is not None and name in joint_angles:
+                row = joint_angles[name]
+                extra = f" o:{row['opposition']:.2f}" if "opposition" in row else ""
+                txt = f"{name[:1].upper()} b:{row['base_deg']:3.0f} m:{row['middle_deg']:3.0f} t:{row['tip_deg']:3.0f} f:{row['flexion']:.2f}{extra}"
+            elif flexions is not None and i < len(flexions):
+                txt = f"{name.title():6s} flex {float(flexions[i]):.2f}"
+            else:
+                txt = f"{name.title():6s} --"
+            cv2.putText(panel, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (230, 232, 236), 1, cv2.LINE_AA)
+            y += 5
+            bar_w = panel_w - 2 * x
+            cv2.rectangle(panel, (x, y), (x + bar_w, y + 4), (55, 60, 66), -1)
+            val = float(flexions[i]) if flexions is not None and i < len(flexions) else 0.0
+            fill = int(bar_w * max(0.0, min(1.0, val)))
+            if fill > 0:
+                cv2.rectangle(panel, (x, y), (x + fill, y + 4), fcol, -1)
+            y += 15
+
+    # Robot targets section (always in panel, never over video).
+    y += 2
+    cv2.line(panel, (x, y), (panel_w - x, y), (50, 55, 62), 1)
+    y += 12
     title = "ROBOT TARGETS" if linked else "ROBOT (offline)"
-    cv2.putText(frame, title, (x_right - 4, y0 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                (230, 230, 230), 1, cv2.LINE_AA)
+    cv2.putText(panel, title, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                (120, 200, 255) if linked else (150, 155, 165), 1, cv2.LINE_AA)
+    y += 12
     for i, spec in enumerate(fingers):
-        y = y0 + i * 56
+        if y > bottom_limit - 70:
+            break
         frac = float(normalized[i]) if normalized is not None and i < len(normalized) else None
         angle = float(positions[i]) if positions is not None and i < len(positions) else None
-        label = f"{spec.id} {spec.name[:7]}"
-        cv2.putText(frame, label, (x_right - 4, y + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
-                    (235, 235, 235), 1, cv2.LINE_AA)
-        if angle is not None and frac is not None:
-            cv2.putText(frame, f"{angle:5.1f} deg", (x_right - 2, y + 46),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 220, 255), 1, cv2.LINE_AA)
-            bar_x = x_right - 4
-            bar_w = 8
-            cv2.rectangle(frame, (bar_x, y + 15), (bar_x + bar_w, y + 38), (70, 70, 70), -1)
-            fill = int(23 * max(0.0, min(1.0, frac)))
-            cv2.rectangle(frame, (bar_x, y + 38 - fill), (bar_x + bar_w, y + 38), (80, 200, 255), -1)
-        else:
-            cv2.putText(frame, "--", (x_right - 2, y + 46), cv2.FONT_HERSHEY_SIMPLEX, 0.35,
-                        (140, 140, 140), 1, cv2.LINE_AA)
+        label = f"{spec.id} {spec.name[:7]:7s}"
+        val_txt = f"{angle:5.1f} deg" if angle is not None else "   --"
+        cv2.putText(panel, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (225, 228, 232), 1, cv2.LINE_AA)
+        cv2.putText(panel, val_txt, (panel_w - 78, y), cv2.FONT_HERSHEY_SIMPLEX, 0.35,
+                    (140, 215, 255) if angle is not None else (130, 135, 145), 1, cv2.LINE_AA)
+        bar_x = x + 72
+        bar_w = panel_w - bar_x - 84
+        if bar_w > 20:
+            cv2.rectangle(panel, (bar_x, y - 7), (bar_x + bar_w, y - 2), (55, 60, 66), -1)
+            if frac is not None:
+                fill = int(bar_w * max(0.0, min(1.0, frac)))
+                if fill > 0:
+                    cv2.rectangle(panel, (bar_x, y - 7), (bar_x + fill, y - 2), (80, 200, 255), -1)
+        y += 13
+
+    # Fingertip trajectory + live coordinates in the remaining space below ROBOT TARGETS.
+    rem_h = bottom_limit - y
+    if rem_h >= 58:
+        y += 3
+        cv2.line(panel, (x, y), (panel_w - x, y), (50, 55, 62), 1)
+        y += 12
+        cv2.putText(panel, "FINGERTIP TRAJECTORY", (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.37,
+                    (120, 200, 255), 1, cv2.LINE_AA)
+        if wrist_frame is None or not getattr(wrist_frame, "valid", False):
+            cv2.putText(panel, "WRIST P:-- R:-- Y:--", (panel_w - 144, y), cv2.FONT_HERSHEY_SIMPLEX, 0.33,
+                        (150, 158, 170), 1, cv2.LINE_AA)
+        y += 6
+
+        box_h = min(88, max(54, bottom_limit - y - 4))
+        box_w = 104
+        bx0, by0 = x, y
+        bx1, by1 = bx0 + box_w, by0 + box_h
+        cv2.rectangle(panel, (bx0, by0), (bx1, by1), (14, 17, 21), -1)
+        cv2.rectangle(panel, (bx0, by0), (bx1, by1), (62, 68, 76), 1)
+        cv2.line(panel, (bx0 + box_w // 2, by0 + 2), (bx0 + box_w // 2, by1 - 2), (34, 38, 44), 1)
+        cv2.line(panel, (bx0 + 2, by0 + box_h // 2), (bx1 - 2, by0 + box_h // 2), (34, 38, 44), 1)
+
+        list_x = bx1 + 10
+        row_step = max(12, min(18, (box_h + 2) // 5))
+        for i, name in enumerate(FINGER_NAMES):
+            fcol = FINGER_COLORS.get(name, (200, 200, 200))
+            pts = tip_history[i] if tip_history is not None and i < len(tip_history) else []
+            if len(pts) >= 2:
+                poly = [
+                    (
+                        bx0 + 4 + int(max(0.0, min(1.0, pt[0])) * (box_w - 8)),
+                        by0 + 4 + int(max(0.0, min(1.0, pt[1])) * (box_h - 8)),
+                    )
+                    for pt in pts
+                ]
+                for p0, p1 in zip(poly[:-1], poly[1:]):
+                    cv2.line(panel, p0, p1, fcol, 1, cv2.LINE_AA)
+            if tips is not None and i < len(tips) and len(tips[i]) >= 2:
+                tx = float(tips[i][0])
+                ty = float(tips[i][1])
+                px = bx0 + 4 + int(max(0.0, min(1.0, tx)) * (box_w - 8))
+                py = by0 + 4 + int(max(0.0, min(1.0, ty)) * (box_h - 8))
+                cv2.circle(panel, (px, py), 3, fcol, -1, cv2.LINE_AA)
+                coord_txt = f"{name[:1].upper()} {name.title():6s} ({tx:.2f},{ty:.2f})"
+            else:
+                coord_txt = f"{name[:1].upper()} {name.title():6s} tip (--,--)"
+            ry = by0 + 10 + i * row_step
+            if ry <= by1 + 2:
+                cv2.circle(panel, (list_x + 3, ry - 3), 3, fcol, -1, cv2.LINE_AA)
+                cv2.putText(panel, coord_txt, (list_x + 10, ry), cv2.FONT_HERSHEY_SIMPLEX, 0.34,
+                            (225, 228, 232) if (tips and i < len(tips)) else (150, 158, 170), 1, cv2.LINE_AA)
+
+    # Bottom keyboard guide.
+    cv2.line(panel, (x, height - 20), (panel_w - x, height - 20), (50, 55, 62), 1)
+    cv2.putText(panel, guide, (x, height - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.33,
+                (170, 178, 188), 1, cv2.LINE_AA)
+    return panel
 
 
 class VisionApp:
@@ -270,6 +424,7 @@ class VisionApp:
         self.last_stdout_time = 0.0
         self.last_result = None
         self.calibration_banner = ""
+        self.tip_history: List[List[tuple]] = [[] for _ in range(5)]
 
     def set_status(self, message: str, seconds: float = 2.5) -> None:
         self.status_message = message
@@ -629,57 +784,60 @@ class VisionApp:
             mirror=False,
         )
 
-        # Compact per-finger joint angle readout (degrees + thumb opposition).
-        if joint_angles is not None:
-            y_ang = 152 if self.synthetic else 130
-            for idx, name in enumerate(FINGER_NAMES):
-                row = joint_angles[name]
-                extra = f" opp {row['opposition']:.2f}" if "opposition" in row else ""
-                text = (
-                    f"{name[:1].upper()}: base {row['base_deg']:3.0f}  mid {row['middle_deg']:3.0f}  "
-                    f"tip {row['tip_deg']:3.0f}  flex {row['flexion']:.2f}{extra}"
-                )
-                cv2.putText(annotated, text, (10, y_ang + idx * 17), cv2.FONT_HERSHEY_SIMPLEX, 0.37,
-                            (0, 0, 0), 3, cv2.LINE_AA)
-                cv2.putText(annotated, text, (10, y_ang + idx * 17), cv2.FONT_HERSHEY_SIMPLEX, 0.37,
-                            (235, 235, 235), 1, cv2.LINE_AA)
-
-        # Bottom guidance line.
+        # Bottom guidance line (rendered inside the external side panel).
         if isinstance(self.detector, OpenCVHandDetector):
-            guide = "SPACE track | C calib | R ROI | B bg | E e-stop | Q quit"
+            guide = "SPACE track | C calib | R ROI | B bg | E estop | Q quit"
         else:
-            guide = "SPACE start/stop | C calibrate | E e-stop | Q quit"
-        cv2.putText(annotated, guide, (10, annotated.shape[0] - 38), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                    (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(annotated, guide, (10, annotated.shape[0] - 38), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                    (255, 255, 255), 1, cv2.LINE_AA)
+            guide = "SPACE start/stop | C calib | E estop | Q quit"
+
+        tips: List[List[float]] = []
+        if observation is not None:
+            for i, tidx in enumerate((4, 8, 12, 16, 20)):
+                if tidx < len(observation.landmarks):
+                    lm = observation.landmarks[tidx]
+                    px = round(float(lm.x), 3)
+                    py = round(float(lm.y), 3)
+                    tips.append([px, py])
+                    self.tip_history[i].append((px, py))
+                    if len(self.tip_history[i]) > 18:
+                        self.tip_history[i] = self.tip_history[i][-18:]
+        else:
+            for i in range(5):
+                if self.tip_history[i]:
+                    self.tip_history[i].clear()
 
         target_positions = (
             self.last_result.positions if self.last_result is not None and self.last_result.positions is not None
             else (self.mapper.last_positions if self.tracking_enabled else None)
         )
         target_norm = self.last_result.normalized if self.last_result is not None else None
-        draw_robot_bars(
-            annotated,
-            self.robot_fingers,
-            target_positions or [],
-            target_norm,
-            fw_connected,
-            top_offset=20 if self.synthetic else 0,
+        panel = build_hud_panel(
+            height=annotated.shape[0],
+            status_lines=status_lines,
+            wrist_frame=wrist_frame,
+            joint_angles=joint_angles,
+            flexions=display_flex,
+            fingers=self.robot_fingers,
+            positions=target_positions or [],
+            normalized=target_norm,
+            linked=fw_connected,
+            guide=guide,
+            tips=tips,
+            tip_history=self.tip_history,
         )
+        annotated = np.hstack([annotated, panel])
 
-        # Stream annotated CV frame + fingertip/pointing metadata to backend GUI at ~15 Hz.
+        # Stream clean tracking feed + external HUD panel to backend GUI at ~15 Hz.
         if self.link.connected and now_mono - self.last_preview_time >= (1.0 / 15.0):
             self.last_preview_time = now_mono
             h_ann, w_ann = annotated.shape[:2]
-            if w_ann > 640:
-                stream_img = cv2.resize(annotated, (640, int(round(h_ann * (640.0 / w_ann)))), interpolation=cv2.INTER_AREA)
+            if w_ann > 980:
+                stream_img = cv2.resize(annotated, (980, int(round(h_ann * (980.0 / w_ann)))), interpolation=cv2.INTER_AREA)
             else:
                 stream_img = annotated
-            ok_jpg, enc = cv2.imencode(".jpg", stream_img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+            ok_jpg, enc = cv2.imencode(".jpg", stream_img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
             if ok_jpg:
                 pose = "NO_HAND"
-                tips = []
                 if observation is not None and display_flex is not None:
                     idx_open = float(display_flex[1]) < 0.30
                     others_closed = (
@@ -695,10 +853,6 @@ class VisionApp:
                         pose = "FIST"
                     else:
                         pose = "ACTIVE"
-                    for tidx in (4, 8, 12, 16, 20):
-                        if tidx < len(observation.landmarks):
-                            lm = observation.landmarks[tidx]
-                            tips.append([round(lm.x, 3), round(lm.y, 3)])
                 meta = {
                     "detector": self.detector_kind,
                     "hand": observation is not None,
